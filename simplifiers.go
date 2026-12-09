@@ -15,10 +15,10 @@ func extractSubSchema(schema Schema, path schemaPath) (Schema, error) {
 
 	invalidPathErr := fmt.Errorf("invalid path: %s", path.String())
 
-	// A single plain part names the keyword the error is about, so the schema
-	// holding it is the root. An indexed part such as "anyOf{1}" names a branch
-	// instead, and has to be descended into even when it stands alone.
-	if len(parts) == 1 && !isIndexedPathPart(parts[0]) {
+	// Only the root path names the root. A single part such as "items" or
+	// "additionalProperties" names a child schema of the root and has to be
+	// descended into, as an indexed part such as "anyOf{1}" does.
+	if path.IsRoot() {
 		return current, nil
 	}
 
@@ -137,10 +137,10 @@ func SimplifyDefault(schema Schema, _ schemaPath) Schema {
 	return schema
 }
 
-// resolveDictAtPath returns the dict that path points at. extractSubSchema treats a
-// single-part path as the root, which is wrong for paths like "properties", so that
-// case is resolved here explicitly. An indexed part such as "anyOf{0}" already names
-// a dict of its own and is left to extractSubSchema even when it stands alone.
+// resolveDictAtPath returns the dict that path points at, including a single-part
+// path such as "properties", which names a dict below the root. An indexed part
+// such as "anyOf{0}" already names a dict of its own and is left to
+// extractSubSchema even when it stands alone.
 func resolveDictAtPath(schema Schema, path schemaPath) (Schema, error) {
 	if len(path.Parts) > 1 || (!path.IsRoot() && isIndexedPathPart(path.Last())) {
 		return extractSubSchema(schema, path)
