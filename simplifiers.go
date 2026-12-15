@@ -23,7 +23,7 @@ func extractSubSchema(schema Schema, path schemaPath) (Schema, error) {
 	}
 
 	for _, part := range parts {
-		if isIndexedPathPart(part) {
+		if _, isPlainKey := current[part].(SchemaDict); !isPlainKey && isIndexedPathPart(part) {
 			next, err := resolveIndexedPathPart(current, part)
 			if err != nil {
 				return nil, invalidPathErr
