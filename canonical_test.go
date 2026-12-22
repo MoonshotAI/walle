@@ -1946,6 +1946,29 @@ func TestCanonicalDegradesLocallyNotWholeSchema(t *testing.T) {
 			gone: []string{"$defs"},
 		},
 		{
+			name: "duplicate required inside an anyOf branch",
+			in:   `{"type":"object","properties":{"x":{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a","a"]},{"type":"null"}]},"y":{"type":"integer"}},"required":["y"]}`,
+			keep: []string{`"required":["a"]`, `{"type":"null"}`, `"y":{"type":"integer"}`, `"required":["y"]`},
+			gone: []string{`["a","a"]`},
+		},
+		{
+			name: "duplicate type inside an anyOf branch",
+			in:   `{"type":"object","properties":{"x":{"anyOf":[{"type":["string","string"]},{"type":"null"}]},"y":{"type":"integer"}}}`,
+			keep: []string{`{"type":["string"]}`, `{"type":"null"}`, `"y":{"type":"integer"}`},
+			gone: []string{`["string","string"]`},
+		},
+		{
+			name: "duplicate required inside a root anyOf branch",
+			in:   `{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a","a"]},{"type":"null"}]}`,
+			keep: []string{`"required":["a"]`, `{"type":"null"}`},
+			gone: []string{`["a","a"]`},
+		},
+		{
+			name: "duplicate type on a property name containing braces",
+			in:   `{"type":"object","properties":{"p{0}":{"type":["string","string"]}}}`,
+			keep: []string{`"p{0}":{"type":["string"]}`},
+		},
+		{
 			// The empty string is a property name like any other, and the enforcer
 			// generates it, so nothing about this node needs rewriting.
 			name: "empty property name",

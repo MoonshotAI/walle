@@ -99,7 +99,10 @@ func removeDuplicateArrayItem(schema Schema, path schemaPath) error {
 	if len(parts) > 1 {
 		for i := 0; i < len(parts)-1; i++ {
 			part := parts[i]
+			// exact keys win, so a property named "p{0}" is not read as an index
 			if next, ok := current[part].(SchemaDict); ok {
+				current = next
+			} else if next, err := resolveIndexedPathPart(current, part); err == nil {
 				current = next
 			} else {
 				return fmt.Errorf("invalid path: %s", path.String())
