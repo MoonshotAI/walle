@@ -2,6 +2,7 @@ package walle
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 )
@@ -613,6 +614,9 @@ func (v *keywordValidators) validateBoundValue(
 	}
 	if kind == boundNumber {
 		return v.utils.IsValidNumber(val, context, path)
+	}
+	if math.Floor(val) != val && !math.IsNaN(val) {
+		return context.RaiseErrorWithSimplify("not a valid integer", path, simplifyFractionalBound(keyword))
 	}
 	return v.utils.IsValidInteger(val, context, path)
 }
