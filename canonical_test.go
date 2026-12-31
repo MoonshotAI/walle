@@ -1953,6 +1953,26 @@ func TestCanonicalDegradesLocallyNotWholeSchema(t *testing.T) {
 			keep: []string{`"":{"type":"string"}`, `"a":{"type":"number"}`},
 		},
 		{
+			// A single-part path such as "items" names a child schema of the root,
+			// not the root itself, so only that child is repaired.
+			name: "unsupported keyword inside root-level items",
+			in:   `{"type":"array","items":{"type":"string","format":"email"}}`,
+			keep: []string{`"items":{"type":"string"}`},
+			gone: []string{"format"},
+		},
+		{
+			name: "invalid bound inside root-level additionalProperties",
+			in:   `{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":{"type":"string","minLength":-1}}`,
+			keep: []string{`"required":["a"]`, `"additionalProperties":{"minLength":0,"type":"string"}`},
+			gone: []string{`"minLength":-1`},
+		},
+		{
+			name: "non-string description inside root-level items",
+			in:   `{"type":"array","items":{"type":"string","description":5}}`,
+			keep: []string{`"items":{"type":"string"}`},
+			gone: []string{"description"},
+		},
+		{
 			name: "title null is dropped",
 			in:   `{"type":"string","title":null}`,
 			keep: []string{`"type":"string"`},
