@@ -179,6 +179,27 @@ func (u *validateUtils) CalculateSchemaSize(schema SchemaDict) int {
 	return len(bytes)
 }
 
+// Only needed when a schema exceeds the size limit with its exact literals.
+// Measure the difference from the float64 JSON encoding used by Validate.
+func retainedNumberSizeDifference(value any) int {
+	difference := 0
+	switch v := value.(type) {
+	case SchemaDict:
+		for _, child := range v {
+			difference += retainedNumberSizeDifference(child)
+		}
+	case SchemaList:
+		for _, child := range v {
+			difference += retainedNumberSizeDifference(child)
+		}
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			return len(v) - serializedSize(f)
+		}
+	}
+	return difference
+}
+
 func refToSchemaPath(ref string) (schemaPath, error) {
 	if ref == "#" {
 		return rootSchemaPath, nil

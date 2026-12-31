@@ -2,7 +2,6 @@ package walle
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 )
@@ -17,28 +16,6 @@ func newKeywordValidators(config *SchemaValidatorConfig) *keywordValidators {
 	return &keywordValidators{
 		utils:  &validateUtils{},
 		config: config,
-	}
-}
-
-// some type validation is done in validateTypeAndKeywords
-func (v *keywordValidators) ValidateType(value any, context *validationContext, path schemaPath) error {
-	switch val := value.(type) {
-	case string:
-		return nil
-	case SchemaList:
-		if v.config.IsUltra() || v.config.IsTest() {
-			// Check for duplicates
-			seen := make(map[string]struct{})
-			for _, t := range val {
-				if _, exists := seen[t.(string)]; exists {
-					return context.RaiseErrorWithSimplify("duplicate types in type array", path, SimplifyRemoveDuplicateType)
-				}
-				seen[t.(string)] = struct{}{}
-			}
-		}
-		return nil
-	default:
-		return context.RaiseErrorWithSimplify("type must be string or array of strings", path.Parent(), SimplifyRemoveParentSchema)
 	}
 }
 
@@ -605,32 +582,33 @@ func (v *keywordValidators) validateBoundValue(
 		return nil
 	}
 
-	val, ok := value.(float64)
+	val, ok := schemaBoundFloat(value)
 	if !ok {
 		return context.RaiseErrorWithSimplify(typeMsg, path, simplifyRemoveKeysAtNode(keyword))
 	}
+	if kind == boundNonNegativeInteger && context.canonical && outsideNativeCount(val) {
+		context.retainBoundWarning("count outside native int range; retaining its literal", path)
+		return nil
+	}
 	if kind == boundNonNegativeInteger && val < 0 {
-		return context.RaiseErrorWithSimplify(keyword+" must be non-negative", path, SimplifyNegativeVal)
+		return context.RaiseErrorWithSimplify(keyword+" must be non-negative", path, simplifyIntegralBounds)
 	}
 	if kind == boundNumber {
 		return v.utils.IsValidNumber(val, context, path)
 	}
-	if math.Floor(val) != val && !math.IsNaN(val) {
-		return context.RaiseErrorWithSimplify("not a valid integer", path, simplifyFractionalBound(keyword))
+	if fractionalIntegerBound(validationBound(value, context.canonical), val) {
+		return context.RaiseErrorWithSimplify("not a valid integer", path, simplifyIntegralBounds)
 	}
 	return v.utils.IsValidInteger(val, context, path)
 }
 
-func bothBoundsPresent(minVal any, hasMin bool, maxVal any, hasMax bool) (float64, float64, bool) {
-	if !hasMin || !hasMax || minVal == nil || maxVal == nil {
-		return 0, 0, false
+func lengthBoundsConflict(minVal, maxVal any, canonical bool) bool {
+	lo, hasLo := schemaBoundFloat(minVal)
+	hi, hasHi := schemaBoundFloat(maxVal)
+	if !hasLo || !hasHi || (canonical && (outsideNativeCount(lo) || outsideNativeCount(hi))) {
+		return false
 	}
-	minNum, minOK := minVal.(float64)
-	maxNum, maxOK := maxVal.(float64)
-	if !minOK || !maxOK {
-		return 0, 0, false
-	}
-	return minNum, maxNum, true
+	return lo > hi
 }
 
 func (v *keywordValidators) ValidateLengthRange(value any, context *validationContext, path schemaPath) error {
@@ -650,10 +628,10 @@ func (v *keywordValidators) ValidateLengthRange(value any, context *validationCo
 	}
 
 	if !v.config.IsLite() {
-		if minVal, maxVal, ok := bothBoundsPresent(minLength, hasMinLength, maxLength, hasMaxLength); ok && minVal > maxVal {
+		if lengthBoundsConflict(minLength, maxLength, context.canonical) {
 			return context.RaiseErrorWithSimplify(
 				fmt.Sprintf("minLength (%v) cannot be greater than maxLength (%v)", minLength, maxLength),
-				path.Append(MinLength), SimplifyDegradeEnclosingSchema,
+				path.Append(MinLength), simplifyIntegralBounds,
 			)
 		}
 	}
@@ -676,18 +654,16 @@ func (v *keywordValidators) ValidateNumericRange(value any, context *validationC
 	}
 
 	kind := boundNumber
-	switch t := schemaType.(type) {
-	case string:
-		if t == Integer {
-			kind = boundInteger
-		}
-	case SchemaList:
-		for _, item := range t {
-			if item == Integer {
-				kind = boundInteger
-				break
-			}
-		}
+	if boundSchemaType(schemaType) == Integer {
+		kind = boundInteger
+	}
+
+	// A decimal interval can contain no integer. The native parser
+	// enforces that empty set directly. Keep the literals when canonicalizing;
+	// strict validation of the original schema still reports fractional bounds.
+	if context.canonical && kind == boundInteger && emptyDecimalIntegerRange(minimum, maximum) {
+		context.retainBoundWarning("integer interval contains no integer; retaining its bounds", path)
+		return nil
 	}
 
 	if err := v.validateBoundValue(minimum, hasMinimum, context, path, Minimum, kind); err != nil {
@@ -697,8 +673,8 @@ func (v *keywordValidators) ValidateNumericRange(value any, context *validationC
 		return err
 	}
 
-	if !v.config.IsLite() {
-		if minVal, maxVal, ok := bothBoundsPresent(minimum, hasMinimum, maximum, hasMaximum); ok && minVal > maxVal {
+	if !v.config.IsLite() && hasMinimum && hasMaximum {
+		if order, ok := compareBounds(validationBound(minimum, context.canonical), validationBound(maximum, context.canonical)); ok && order > 0 {
 			return context.RaiseErrorWithSimplify(
 				fmt.Sprintf("minimum (%v) cannot be greater than maximum (%v)", minimum, maximum),
 				path, SimplifyRemoveParentSchema,
@@ -726,10 +702,10 @@ func (v *keywordValidators) ValidateItemsRange(value any, context *validationCon
 	}
 
 	if !v.config.IsLite() {
-		if minVal, maxVal, ok := bothBoundsPresent(minItems, hasMinItems, maxItems, hasMaxItems); ok && minVal > maxVal {
+		if lengthBoundsConflict(minItems, maxItems, context.canonical) {
 			return context.RaiseErrorWithSimplify(
 				fmt.Sprintf("minItems (%v) cannot be greater than maxItems (%v)", minItems, maxItems),
-				path.Append(MinItems), SimplifyDegradeEnclosingSchema,
+				path.Append(MinItems), simplifyIntegralBounds,
 			)
 		}
 	}

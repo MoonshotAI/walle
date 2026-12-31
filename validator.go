@@ -50,7 +50,6 @@ func newSchemaValidator(options ...SchemaValidatorOption) *schemaValidator {
 	}
 
 	// Register keyword validators
-	validator.keywordValidators[Type] = kv.ValidateType
 	validator.keywordValidators[Properties] = kv.ValidateProperties
 	validator.keywordValidators[Required] = kv.ValidateRequired
 	validator.keywordValidators[Enum] = kv.ValidateEnum
@@ -254,21 +253,6 @@ func (v *schemaValidator) TraverseSchema(schema SchemaDict, path schemaPath, cur
 				)
 			}
 		}
-
-		if typeList, ok := schema[Type].(SchemaList); ok && len(typeList) > 1 {
-			if _, hasEnum := schema[Enum]; hasEnum {
-				for _, t := range typeList {
-					if typeStr, ok := t.(string); ok {
-						if typeStr == Object || typeStr == Array {
-							return currentDepth, v.context.RaiseErrorWithSimplify(
-								fmt.Sprintf("type %s is not allowed in combination with enum", typeStr),
-								path, SimplifyRemoveParentSchema,
-							)
-						}
-					}
-				}
-			}
-		}
 	}
 	// else {
 	// Empty schema {} is valid
@@ -425,17 +409,33 @@ func (v *schemaValidator) validateTypeAndKeywords(schema SchemaDict, path schema
 			if len(types) == 0 {
 				return v.context.RaiseErrorWithSimplify("type array cannot be empty", path, SimplifyRemoveParentSchema)
 			}
+			// Repeated types must be repaired before the multi-type rules
+			// can discard constraints such as minLength or properties.
+			if len(types) > 1 && (v.config.IsUltra() || v.config.IsTest()) {
+				seen := make(map[string]bool, len(types))
+				for _, name := range types {
+					if seen[name] {
+						return v.context.RaiseErrorWithSimplify("duplicate types in type array", v.MakePath(path, Type), SimplifyRemoveDuplicateType)
+					}
+					seen[name] = true
+				}
+			}
+		default:
+			return v.context.RaiseErrorWithSimplify("type must be string or array of strings", path, SimplifyRemoveParentSchema)
 		}
 
 		if len(types) > 1 {
 			allowedEnum := false
-			if len(types) == 2 && schema[Enum] != nil {
+			if _, hasEnum := schema[Enum]; hasEnum {
 				for _, t := range types {
 					if t == Object || t == Array {
-						return v.context.RaiseErrorWithSimplify("object and array cannot be used in combination with multiple types", path, SimplifyRemoveParentSchema)
+						return v.context.RaiseErrorWithSimplify(
+							fmt.Sprintf("type %s is not allowed in combination with enum", t),
+							path, SimplifyRemoveParentSchema,
+						)
 					}
 				}
-				allowedEnum = true
+				allowedEnum = len(types) == 2 && schema[Enum] != nil
 			}
 
 			if v.config.IsGreaterThanStrict() {
@@ -610,24 +610,15 @@ func (v *schemaValidator) validateRangeKeywordsForAllowedTypes(schema SchemaDict
 func (v *schemaValidator) Validate(schema any) error {
 	switch s := schema.(type) {
 	case string:
-		var schemaDict SchemaDict
-		err := json.Unmarshal([]byte(s), &schemaDict)
+		parsed, err := parseSchema(s)
 		if err != nil {
-			switch e := err.(type) {
-			case *json.SyntaxError:
-				return NewUnmarshalError(fmt.Errorf("JSON syntax error at offset %d: %s", e.Offset, e.Error()))
-			case *json.UnmarshalTypeError:
-				return NewUnmarshalError(fmt.Errorf("JSON type error at offset %d: expected %s but got %s",
-					e.Offset, e.Type, e.Value))
-			default:
-				return NewUnmarshalError(err)
-			}
+			return err
 		}
-		return v.validateSchemaDict(schemaDict)
+		return v.validateSchemaDict(parsed, false)
 	case SchemaDict:
-		return v.validateSchemaDict(s)
+		return v.validateSchemaDict(s, false)
 	case Schema:
-		return v.validateSchemaDict(s)
+		return v.validateSchemaDict(s, false)
 	default:
 		return v.context.RaiseError("input schema must be a string or map", rootSchemaPath)
 	}
@@ -646,31 +637,41 @@ func (v *schemaValidator) CanonicalWithMaxAttempts(schema Schema, maxAttempts in
 		distributeAnyOfParentKeywords(inferMissingTypes(hoistLocalRefs(schema))),
 		v.config.MaxSchemaSize,
 	)
-	currentSchema := Schema(inlined)
 
 	// Siblings the copy budget could not fold in were dropped in one pass rather
 	// than one retry at a time; surface exactly what was lost as the warning.
-	var rawErr error
+	var budgetWarning error
 	if len(droppedSiblings) > 0 {
 		const maxReported = 5
 		shown := droppedSiblings
 		if len(shown) > maxReported {
 			shown = droppedSiblings[:maxReported]
 		}
-		rawErr = fmt.Errorf(
+		budgetWarning = fmt.Errorf(
 			"inlining every $ref would exceed the schema size limit, so %d sibling constraint(s) were dropped instead: %s",
 			len(droppedSiblings), strings.Join(shown, ", "),
 		)
 	}
 
+	out, warning := v.canonicalizeInlined(Schema(inlined), maxAttempts)
+	return out, canonicalWarning(warning, budgetWarning)
+}
+
+func (v *schemaValidator) canonicalizeInlined(currentSchema Schema, maxAttempts int) (string, error) {
+	var rawErr error
 	for i := 0; i < maxAttempts; i++ {
-		err := v.Validate(currentSchema)
+		err := v.validateSchemaDict(currentSchema, true)
 		if i == 0 && err != nil {
 			rawErr = err
 		}
 		if err == nil {
 			schemaStr, _ := json.Marshal(currentSchema)
-			return string(schemaStr), rawErr
+			// An exact literal can exceed the input budget in its original
+			// spelling but fit after integer rounding. Check the final encoding.
+			if len(schemaStr) > v.config.MaxSchemaSize {
+				return "{}", canonicalWarning(rawErr, v.context.RaiseError("schema exceeds maximum allowed size", rootSchemaPath))
+			}
+			return string(schemaStr), canonicalWarning(rawErr, v.context.retainedBoundWarning)
 		}
 
 		if schemaErr, ok := err.(*SchemaError); ok && schemaErr.SimplifyFunc != nil {
@@ -680,16 +681,34 @@ func (v *schemaValidator) CanonicalWithMaxAttempts(schema Schema, maxAttempts in
 			}
 			currentSchema = schemaErr.SimplifyFunc(currentSchema, pathObj)
 		} else {
-			return "{}", rawErr
+			return "{}", canonicalWarning(rawErr, err)
 		}
 	}
 
 	return "{}", rawErr
 }
 
-func (v *schemaValidator) validateSchemaDict(schema SchemaDict) error {
+// Preserve the first repair and explain any retained limit or final failure.
+// Keep the public SchemaError type and path for callers that inspect them.
+func canonicalWarning(first, last error) error {
+	if first == nil {
+		return last
+	}
+	if last == nil || first == last {
+		return first
+	}
+	if original, ok := first.(*SchemaError); ok {
+		combined := *original
+		combined.Message += ". " + last.Error()
+		return &combined
+	}
+	return fmt.Errorf("%w. %v", first, last)
+}
+
+func (v *schemaValidator) validateSchemaDict(schema SchemaDict, canonical bool) error {
 	// Reset state
 	v.Reset()
+	v.context.canonical = canonical
 
 	if schema == nil {
 		return v.context.RaiseError("schema must be a dict", rootSchemaPath)
@@ -707,7 +726,16 @@ func (v *schemaValidator) validateSchemaDict(schema SchemaDict) error {
 	v.context.SchemaRoot = schema
 
 	// Verify schema string length
-	if v.utils.CalculateSchemaSize(schema) > v.config.MaxSchemaSize {
+	var size int
+	if canonical {
+		size = canonicalBudgetSize(schema)
+	} else {
+		size = v.utils.CalculateSchemaSize(schema)
+		if size > v.config.MaxSchemaSize {
+			size -= retainedNumberSizeDifference(schema)
+		}
+	}
+	if size > v.config.MaxSchemaSize {
 		return v.context.RaiseError("schema exceeds maximum allowed size", rootSchemaPath)
 	}
 
@@ -740,6 +768,19 @@ func (v *schemaValidator) refSiblingContradiction(schema SchemaDict, path schema
 	refStr, ok := schema[Ref].(string)
 	if !ok {
 		return ""
+	}
+
+	// Canonical must diagnose the same target it will merge. Direct
+	// validation keeps its existing reference and error reporting rules.
+	if v.context.canonical {
+		if len(schema) == 1 {
+			return ""
+		}
+		target, resolved := resolveCanonicalRef(v.context.SchemaRoot, refStr)
+		if resolved == "#" {
+			target = v.context.SchemaRoot
+		}
+		return unsatisfiableOverlap(schema, target)
 	}
 
 	target, err := v.utils.ResolveRef(v.context.SchemaRoot, refStr, v.context, path)
@@ -1134,7 +1175,7 @@ func (v *schemaValidator) checkRefTermination(schema SchemaDict, visitedRefs map
 // terminates no matter what items demands. Only a non-empty lower bound forces
 // us to prove that items itself can terminate.
 func (v *schemaValidator) arrayTerminates(schema SchemaDict, visitedRefs map[string]struct{}, memo map[string]bool, path schemaPath) (bool, bool, error) {
-	if minItems, ok := schema[MinItems].(float64); !ok || minItems <= 0 {
+	if !arrayRequiresItems(schema, v.context.canonical) {
 		return true, false, nil
 	}
 
@@ -1465,7 +1506,12 @@ func (v *schemaValidator) isInRefAllowedContexts(part string) bool {
 
 func parseSchema(jsonStr string) (Schema, error) {
 	var schemaDict SchemaDict
-	err := json.Unmarshal([]byte(jsonStr), &schemaDict)
+	decoder := json.NewDecoder(strings.NewReader(jsonStr))
+	decoder.UseNumber()
+	err := decoder.Decode(&schemaDict)
+	if err == nil && strings.Trim(jsonStr[decoder.InputOffset():], " \t\r\n") != "" {
+		return nil, NewUnmarshalError(fmt.Errorf("unexpected data after JSON schema"))
+	}
 	if err != nil {
 		switch e := err.(type) {
 		case *json.SyntaxError:
@@ -1476,6 +1522,9 @@ func parseSchema(jsonStr string) (Schema, error) {
 		default:
 			return nil, NewUnmarshalError(err)
 		}
+	}
+	if _, err := convertDecodedNumbers(schemaDict, schemaObject, localRefTargets(schemaDict)); err != nil {
+		return nil, NewUnmarshalError(err)
 	}
 	return schemaDict, nil
 }

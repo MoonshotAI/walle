@@ -3,25 +3,13 @@ package walle
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
 	"reflect"
 	"sort"
 )
 
 // Merging sibling constraints into a $ref target.
-
-// lowerBoundKeywords tighten as the value grows.
-var lowerBoundKeywords = map[string]bool{
-	MinLength: true,
-	MinItems:  true,
-	Minimum:   true,
-}
-
-// upperBoundKeywords tighten as the value shrinks.
-var upperBoundKeywords = map[string]bool{
-	MaxLength: true,
-	MaxItems:  true,
-	Maximum:   true,
-}
 
 // refInlineBudget tracks the remaining copy allowance for one inlining pass,
 // in serialized bytes. The budget is the headroom left under the schema size
@@ -36,10 +24,7 @@ type refInlineBudget struct {
 }
 
 func (b *refInlineBudget) tryConsume(cost int) bool {
-	if b.exhausted {
-		return false
-	}
-	if cost > b.remaining {
+	if cost > 0 && cost > b.remaining {
 		b.exhausted = true
 		return false
 	}
@@ -56,32 +41,162 @@ func serializedSize(node any) int {
 	return len(encoded)
 }
 
+// References can share one long decimal until validation rounds it. Measure
+// containers in pieces so sizing their expansion never builds a single JSON
+// buffer containing every copy of that literal.
+func expandedJSONSize(value any) int {
+	size := 2 // Braces or brackets.
+	switch v := value.(type) {
+	case SchemaDict:
+		if v == nil {
+			return len("null")
+		}
+		for key, item := range v {
+			n := expandedJSONSize(item)
+			if n == 0 {
+				return 0 // Same marshal-error convention as serializedSize.
+			}
+			size += serializedSize(key) + 1 + n
+		}
+		return size + max(0, len(v)-1)
+	case SchemaList:
+		if v == nil {
+			return len("null")
+		}
+		for _, item := range v {
+			n := expandedJSONSize(item)
+			if n == 0 {
+				return 0
+			}
+			size += n
+		}
+		return size + max(0, len(v)-1)
+	default:
+		return serializedSize(value)
+	}
+}
+
+// canonicalBudgetSize measures the integer bounds Canonical will emit, both
+// during reference expansion and before repair. An empty integer interval
+// keeps its original literals and is charged their full size.
+func canonicalBudgetSize(node SchemaDict) int {
+	return expandedJSONSize(node) - integerBoundSavings(node)
+}
+
+func integerBoundSavings(node SchemaDict) int {
+	saved := 0
+	if boundSchemaType(node[Type]) == Integer && !emptyDecimalIntegerRange(node[Minimum], node[Maximum]) {
+		for _, key := range []string{Minimum, Maximum} {
+			n := node[key]
+			if _, ok := schemaBoundFloat(n); !ok {
+				continue
+			}
+			rounded := roundedIntegerBound(n, key == Minimum)
+			if rounded == n {
+				continue
+			}
+			saved += serializedSize(n) - serializedSize(rounded)
+		}
+	}
+	for _, child := range childSchemas(node) {
+		saved += integerBoundSavings(child)
+	}
+	return saved
+}
+
 // inlineConflictingRefSiblings rewrites every node that holds both a $ref and
 // its own constraints, replacing it with the merged schema. The input is not
 // modified; when there is nothing to merge the original is returned as is.
 //
-// Inlining copies the definition at every use site, so a DAG of definitions
-// expands exponentially. Once the copy budget -- the headroom under the schema
-// size limit -- runs out, the siblings that could not be folded in are stripped
-// in one pass and reported, so the caller can warn about exactly what was lost.
+// Try the normal copy budget first. If it runs out, a second bounded
+// pass can reclaim the space of definitions made obsolete by inlining.
 func inlineConflictingRefSiblings(root SchemaDict, maxSchemaSize int) (SchemaDict, []string) {
 	if len(root) == 0 || !hasMergeableRefSibling(root, root) {
 		return root, nil
 	}
 
-	copied, ok := deepCopyValue(root).(SchemaDict)
-	if !ok {
-		return root, nil
-	}
-
-	budget := &refInlineBudget{remaining: maxSchemaSize - serializedSize(copied)}
-	mergeRefSiblings(copied, copied, budget)
-	pruneOrphanDefs(copied)
-	if !budget.exhausted {
+	remaining := maxSchemaSize - canonicalBudgetSize(root)
+	copied, complete := inlineWithBudget(root, remaining)
+	if complete {
 		return copied, nil
 	}
 
+	if defs, ok := root[Defs].(SchemaDict); ok && len(defs) > 0 {
+		// The $defs member includes its separating comma. Bound the extra
+		// space by one schema even when the input itself is oversized.
+		defsBytes := canonicalBudgetSize(SchemaDict{Defs: defs}) - len("{}") + len(",")
+		retry, complete := retryInlineFromRoot(root, remaining+min(maxSchemaSize, defsBytes))
+		if complete && canonicalBudgetSize(retry) <= maxSchemaSize {
+			return retry, nil
+		}
+	}
+
 	return copied, stripRefSiblings(copied, copied, nil)
+}
+
+func inlineWithBudget(root SchemaDict, remaining int) (SchemaDict, bool) {
+	copied := deepCopyValue(root).(SchemaDict)
+	budget := &refInlineBudget{remaining: remaining}
+	mergeRefSiblings(copied, copied, budget)
+	pruneOrphanDefs(copied)
+	return copied, !budget.exhausted
+}
+
+// On retry, resolve against the original definitions. Expanding a definition
+// before copying it into its parent charges the same subtree at every level.
+// Instead, follow only references left in the output, once per definition.
+func retryInlineFromRoot(root SchemaDict, remaining int) (SchemaDict, bool) {
+	out := deepCopyValue(root).(SchemaDict)
+	defs := out[Defs].(SchemaDict)
+	delete(out, Defs)
+	budget := &refInlineBudget{remaining: remaining}
+	kept := SchemaDict{}
+	queue := []any{out}
+	for len(queue) > 0 {
+		node := queue[0]
+		queue = queue[1:]
+		mergeRefSiblings(node, root, budget)
+		if budget.exhausted {
+			return nil, false
+		}
+
+		if len(defs) == 0 {
+			continue
+		}
+		refs := collectRefs(node)
+		sort.Strings(refs)
+		for _, ref := range refs {
+			if ref == "#" {
+				// Match pruneOrphanDefs: the entire document is referenced.
+				for _, name := range sortedSchemaKeys(defs) {
+					kept[name] = defs[name]
+					queue = append(queue, defs[name])
+				}
+				clear(defs)
+				break
+			}
+			parts, ok := defsRefParts(ref)
+			if !ok || len(parts) < 2 || parts[0] != Defs {
+				continue
+			}
+			name := parts[1]
+			if def, pending := defs[name]; pending {
+				delete(defs, name)
+				kept[name] = def
+				queue = append(queue, def)
+			}
+		}
+	}
+	if len(kept) > 0 {
+		out[Defs] = kept
+	}
+	return out, true
+}
+
+func sortedSchemaKeys(node SchemaDict) []string {
+	keys := mapKeys(node)
+	sort.Strings(keys)
+	return keys
 }
 
 // stripRefSiblings removes the sibling constraints of every node that was
@@ -98,24 +213,18 @@ func stripRefSiblings(node any, root SchemaDict, path []string) []string {
 	case SchemaDict:
 		if ref, ok := n[Ref].(string); ok {
 			if siblings, ok := mergeableSiblings(n, root, ref); ok {
-				keys := make([]string, 0, len(siblings))
-				for key := range siblings {
-					keys = append(keys, key)
-				}
-				sort.Strings(keys)
-
 				where := "root"
 				if len(path) > 0 {
 					where = newSchemaPathFromParts(path).String()
 				}
-				for _, key := range keys {
+				for _, key := range sortedSchemaKeys(siblings) {
 					delete(n, key)
 					dropped = append(dropped, fmt.Sprintf("%s at %s", key, where))
 				}
 			}
 		}
-		for key, value := range n {
-			dropped = append(dropped, stripRefSiblings(value, root, append(path, key))...)
+		for _, key := range sortedSchemaKeys(n) {
+			dropped = append(dropped, stripRefSiblings(n[key], root, append(path, key))...)
 		}
 	case SchemaList:
 		for i, item := range n {
@@ -130,8 +239,8 @@ func stripRefSiblings(node any, root SchemaDict, path []string) []string {
 // would drop: annotations and the root's own $defs / $id stay, and so does a
 // node whose siblings contradict the referenced schema.
 func mergeableSiblings(node SchemaDict, root SchemaDict, ref string) (SchemaDict, bool) {
-	target, ok := resolveDefsRef(root, ref)
-	if !ok || len(target) == 0 {
+	target, _ := resolveCanonicalRef(root, ref)
+	if len(target) == 0 {
 		return nil, false
 	}
 
@@ -419,14 +528,11 @@ func branchContradictsParent(root SchemaDict, outer SchemaDict, branch SchemaDic
 	}
 
 	ref, ok := branch[Ref].(string)
-	if !ok || refIsRecursive(root, ref) {
-		return false
-	}
-	target, ok := resolveDefsRef(root, ref)
 	if !ok {
 		return false
 	}
-	return unsatisfiableOverlap(outer, target) != ""
+	target, ref := resolveCanonicalRef(root, ref)
+	return target != nil && !refIsRecursive(root, ref) && unsatisfiableOverlap(outer, target) != ""
 }
 
 // pruneOrphanDefs removes root-level $defs entries that nothing points at any
@@ -498,31 +604,28 @@ func hasMergeableRefSibling(node any, root SchemaDict) bool {
 // node the budget refuses keeps its $ref and siblings; stripRefSiblings drops
 // them afterwards in one pass, the same fallback validation would apply.
 func mergeRefSiblings(node any, root SchemaDict, budget *refInlineBudget) {
+	if budget.exhausted {
+		return
+	}
 	switch n := node.(type) {
 	case SchemaDict:
-		if target, siblings, ok := mergeableRefTarget(n, root); ok {
-			// Charge the marginal growth: the merged node replaces the $ref node,
-			// so the node's own bytes come back. Merged output never exceeds
-			// target plus siblings, so this stays an upper bound of the real cost.
-			cost := serializedSize(target) + serializedSize(siblings) - serializedSize(n)
-			if cost < 0 {
-				cost = 0
+		// A definition may itself be a reference. Carry the use-site
+		// constraints through each alias. mergeableRefTarget excludes cycles.
+		for {
+			target, siblings, ok := mergeableRefTarget(n, root)
+			if !ok {
+				break
 			}
-			if budget.tryConsume(cost) {
-				merged := mergeStricter(siblings, target)
-				for key := range n {
-					delete(n, key)
-				}
-				for key, value := range merged {
-					n[key] = value
-				}
-				// The merged result can itself carry a $ref from the definition body,
-				// but its siblings have already been folded in, so keep walking the
-				// children only.
+			merged := mergeStricter(siblings, target)
+			if !budget.tryConsume(canonicalBudgetSize(merged) - canonicalBudgetSize(n)) {
+				return
 			}
+			clear(n)
+			maps.Copy(n, merged)
 		}
-		for _, value := range n {
-			mergeRefSiblings(value, root, budget)
+		// A limited budget must keep the same constraints on every run.
+		for _, key := range sortedSchemaKeys(n) {
+			mergeRefSiblings(n[key], root, budget)
 		}
 	case SchemaList:
 		for _, item := range n {
@@ -549,8 +652,8 @@ func mergeableRefTarget(node SchemaDict, root SchemaDict) (SchemaDict, SchemaDic
 		return nil, nil, false
 	}
 
-	target, ok := resolveDefsRef(root, ref)
-	if !ok || len(target) == 0 {
+	target, ref := resolveCanonicalRef(root, ref)
+	if len(target) == 0 {
 		return nil, nil, false
 	}
 
@@ -591,8 +694,8 @@ func mergeRefSiblingDroppingContradiction(root, node SchemaDict) (SchemaDict, bo
 		return nil, false
 	}
 
-	target, ok := resolveDefsRef(root, ref)
-	if !ok || len(target) == 0 || refIsRecursive(root, ref) {
+	target, ref := resolveCanonicalRef(root, ref)
+	if len(target) == 0 || refIsRecursive(root, ref) {
 		return nil, false
 	}
 
@@ -626,6 +729,31 @@ func siblingsWouldLoseConstraint(siblings, target SchemaDict) bool {
 		}
 	}
 	return false
+}
+
+// resolveCanonicalRef follows only bare aliases. Stop at the first node
+// with siblings so its constraints participate in the merge. Recursion
+// checks must use the resolved reference, not the alias that led to it.
+// For the document root, return (nil, "#"): the caller can check its
+// constraints, but there is no definition to inline.
+func resolveCanonicalRef(root SchemaDict, ref string) (SchemaDict, string) {
+	seen := map[string]bool{}
+	for !seen[ref] {
+		if ref == "#" {
+			return nil, ref
+		}
+		target, ok := resolveDefsRef(root, ref)
+		if !ok {
+			return nil, ""
+		}
+		next, alias := target[Ref].(string)
+		if !alias || len(target) != 1 {
+			return target, ref
+		}
+		seen[ref] = true
+		ref = next
+	}
+	return nil, ""
 }
 
 // resolveDefsRef resolves "#/$defs/Name" style pointers against root. "#" is
@@ -754,18 +882,27 @@ func mergeStricter(siblings, target SchemaDict) SchemaDict {
 // keep, so the caller drops the keyword rather than picking a side and accepting
 // what the other side ruled out.
 func stricterValue(keyword string, fromTarget, fromSibling any) (any, bool) {
-	switch {
-	case lowerBoundKeywords[keyword]:
-		return largerNumber(fromTarget, fromSibling), true
-	case upperBoundKeywords[keyword]:
-		return smallerNumber(fromTarget, fromSibling), true
-	case keyword == Type:
+	switch keyword {
+	case MinLength, MinItems, MaxLength, MaxItems:
+		lower := keyword == MinLength || keyword == MinItems
+		target, targetOK := effectiveCount(fromTarget, lower)
+		sibling, siblingOK := effectiveCount(fromSibling, lower)
+		// Compare effective counts but keep the selected literal. This preserves
+		// the native conversion and warning for an out-of-range bound.
+		tighter := (lower && sibling > target) || (!lower && sibling < target)
+		if !targetOK || (siblingOK && tighter) {
+			return fromSibling, true
+		}
+		return fromTarget, true
+	case Minimum, Maximum:
+		return stricterBound(fromTarget, fromSibling, keyword == Minimum), true
+	case Type:
 		return intersectTypes(fromTarget, fromSibling)
-	case keyword == Enum:
+	case Enum:
 		return intersectEnums(fromTarget, fromSibling)
-	case keyword == Required:
+	case Required:
 		return unionRequired(fromTarget, fromSibling), true
-	case keyword == Properties:
+	case Properties:
 		return mergeProperties(fromTarget, fromSibling), true
 	}
 
@@ -775,42 +912,30 @@ func stricterValue(keyword string, fromTarget, fromSibling any) (any, bool) {
 	return fromSibling, true
 }
 
-func largerNumber(a, b any) any {
-	x, okA := numericValue(a)
-	y, okB := numericValue(b)
-	if !okA {
+func stricterBound(a, b any, lower bool) any {
+	order, ok := compareBounds(a, b)
+	if !ok {
+		// Keep the numeric side if only one bound is well formed.
+		if _, valid := numericValue(a); valid {
+			return a
+		}
 		return b
 	}
-	if !okB {
-		return a
-	}
-	if x >= y {
-		return a
-	}
-	return b
-}
-
-func smallerNumber(a, b any) any {
-	x, okA := numericValue(a)
-	y, okB := numericValue(b)
-	if !okA {
+	if (lower && order < 0) || (!lower && order > 0) {
 		return b
 	}
-	if !okB {
-		return a
-	}
-	if x <= y {
-		return a
-	}
-	return b
+	return a
 }
 
 func numericValue(value any) (float64, bool) {
 	switch v := value.(type) {
 	case float64:
-		return v, true
+		return v, !math.IsNaN(v) && !math.IsInf(v, 0)
+	case json.Number:
+		n, err := v.Float64()
+		return n, err == nil && !math.IsNaN(n) && !math.IsInf(n, 0)
 	case float32:
-		return float64(v), true
+		return numericValue(float64(v))
 	case int:
 		return float64(v), true
 	case int64:

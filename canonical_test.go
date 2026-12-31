@@ -2083,6 +2083,108 @@ func TestCanonicalDegradesLocallyNotWholeSchema(t *testing.T) {
 	}
 }
 
+func TestCanonicalBatchDuplicates(t *testing.T) {
+	for _, tc := range []struct{ name, input, want string }{
+		{"required",
+			`{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["b","a","b"]}`,
+			`{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["b","a"]}`},
+		{"type", `{"type":["string","string"]}`, `{"type":["string"]}`},
+	} {
+		for _, count := range []int{19, 20, 21, 100} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, count), func(t *testing.T) {
+				build := func(branch string) Schema {
+					props := SchemaDict{"keep": SchemaDict{Type: Integer}}
+					for i := 0; i < count; i++ {
+						child, err := ParseSchema(`{"anyOf":[` + branch + `,{"type":"null"}]}`)
+						if err != nil {
+							t.Fatal(err)
+						}
+						props[fmt.Sprintf("x%d", i)] = SchemaDict(child)
+					}
+					return Schema{Type: Object, Properties: props, Required: SchemaList{"keep"}}
+				}
+				got, warning := build(tc.input).Canonical()
+				parsed, err := ParseSchema(got)
+				if err != nil || warning == nil || !reflect.DeepEqual(parsed, build(tc.want)) {
+					t.Fatalf("unexpected result %s, warning %v, parse error %v", got, warning, err)
+				}
+				if again, err := parsed.Canonical(); err != nil || again != got {
+					t.Fatalf("second canonicalization returned %s, %v", again, err)
+				}
+			})
+		}
+	}
+}
+
+func TestCanonicalDeduplicatesBeforeCheckingTypeRestrictions(t *testing.T) {
+	input, err := ParseSchema(`{
+		"type":["object","object"],
+		"properties":{
+			"label":{"anyOf":[{"type":["string","string"],"minLength":2},{"type":"null"}]},
+			"tag":{"type":["string","string"],"enum":["a","b"]}
+		},
+		"required":["tag","label","tag"],
+		"default":{"type":["a","a"],"required":["x","x"]}
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ParseSchema(`{
+		"type":["object"],
+		"properties":{
+			"label":{"anyOf":[{"type":["string"],"minLength":2},{"type":"null"}]},
+			"tag":{"type":["string"],"enum":["a","b"]}
+		},
+		"required":["tag","label"],
+		"default":{"type":["a","a"],"required":["x","x"]}
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := newSchemaValidator(WithValidateLevel(ValidateLevelUltra))
+	got, warning := validator.CanonicalWithMaxAttempts(input, 2)
+	parsed, err := ParseSchema(got)
+	if err != nil || warning == nil || !reflect.DeepEqual(parsed, want) {
+		t.Fatalf("unexpected result %s, warning %v, parse error %v", got, warning, err)
+	}
+}
+
+func TestCanonicalDuplicateContainerTypesWithEnum(t *testing.T) {
+	for _, tc := range []struct{ kind, constraints, values string }{
+		{Object, `"properties":{"x":{"type":"string"}},"required":["x"]`, `[{"x":"a"}]`},
+		{Array, `"items":{"type":"string"}`, `[["a"]]`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			canonical := func(types ...any) string {
+				t.Helper()
+				raw := fmt.Sprintf(`{%s,"enum":%s}`, tc.constraints, tc.values)
+				schema, err := ParseSchema(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				schema[Type] = SchemaList(types)
+				got, warning := schema.Canonical()
+				if warning == nil {
+					t.Fatal("expected a warning for unsupported enum")
+				}
+				return got
+			}
+			single := canonical(tc.kind)
+			want, err := ParseSchema(fmt.Sprintf(`{"type":[%q],%s}`, tc.kind, tc.constraints))
+			if err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := ParseSchema(single)
+			if err != nil || !reflect.DeepEqual(parsed, want) {
+				t.Fatalf("expected only enum to be removed, got %s", single)
+			}
+			if got := canonical(tc.kind, tc.kind); got != single {
+				t.Fatalf("duplicate type produced %s, manually deduplicated produced %s", got, single)
+			}
+		})
+	}
+}
+
 // A keyword next to $ref is an independent assertion, so the effective
 // constraint is the conjunction of both sides. Canonical folds the definition
 // into the use site and keeps whichever value admits fewer instances, rather
@@ -2443,5 +2545,355 @@ func TestCanonicalInliningBelowCopyBudgetUnchanged(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected %s in canonical output, got %s", want, out)
 		}
+	}
+}
+
+func TestCanonicalRefBudgetWithExactBounds(t *testing.T) {
+	makeSchema := func(count int, typ, maximum string) (Schema, string) {
+		t.Helper()
+		minimum := "1." + strings.Repeat("0", 2000) + "1"
+		props := make(SchemaDict, count)
+		for i := 0; i < count; i++ {
+			props[fmt.Sprintf("field%d", i)] = SchemaDict{Ref: "#/$defs/N", Maximum: json.Number(maximum)}
+		}
+		raw, err := json.Marshal(Schema{Type: Object, Properties: props, Defs: SchemaDict{
+			"N": SchemaDict{Type: typ, Minimum: json.Number(minimum)},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := ParseSchema(string(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, minimum
+	}
+	for _, n := range []int{60, 120, 1000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			s, _ := makeSchema(n, Integer, "10")
+			got, warn := s.Canonical()
+			if warn == nil || strings.Contains(warn.Error(), "dropped") {
+				t.Fatalf("unexpected warning: %v", warn)
+			}
+			out, err := ParseSchema(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			props, ok := out[Properties].(SchemaDict)
+			want := SchemaDict{Type: Integer, Minimum: 2.0, Maximum: 10.0}
+			if !ok || len(props) != n {
+				t.Fatalf("got %d properties, want %d", len(props), n)
+			}
+			for name, prop := range props {
+				if !reflect.DeepEqual(prop, want) {
+					t.Fatalf("%s: got %v, want %v", name, prop, want)
+				}
+			}
+		})
+	}
+	// These literals survive Canonical. Both the number case and the empty
+	// integer interval formed by the use site's upper bound must pay full cost.
+	for _, tc := range []struct{ typ, maximum string }{{Number, "10"}, {Integer, "1.5"}} {
+		t.Run(tc.typ, func(t *testing.T) {
+			s, literal := makeSchema(120, tc.typ, tc.maximum)
+			s[Properties].(SchemaDict)["repair"] = SchemaDict{Type: Integer, Minimum: 2.5}
+			got, warn := s.Canonical()
+			if warn == nil || !strings.Contains(warn.Error(), "maximum at properties.") || !strings.Contains(warn.Error(), "not a valid integer") {
+				t.Fatalf("expected dropped-constraint and repair warnings, got %v", warn)
+			}
+			dropped := 120 - strings.Count(got, `"maximum":`)
+			if dropped <= 0 || !strings.Contains(warn.Error(), fmt.Sprintf("%d sibling constraint(s) were dropped", dropped)) {
+				t.Fatalf("%d use sites lost their upper bound, warning: %v", dropped, warn)
+			}
+			if len(got) > DefaultValidatorConfig().MaxSchemaSize || !strings.Contains(got, literal) || !strings.Contains(got, `"$ref"`) {
+				t.Fatal("expected a bounded output with retained literals and references")
+			}
+		})
+	}
+}
+
+func TestCanonicalRefBudgetWhenInputNeedsRounding(t *testing.T) {
+	const limit = 128
+	literal := "1." + strings.Repeat("0", 256) + "1"
+	for _, raw := range []string{
+		`{"$defs":{"N":{"type":"integer","minimum":` + literal + `}},"$ref":"#/$defs/N","maximum":10}`,
+		`{"$defs":{"N":{"type":"integer","maximum":10}},"$ref":"#/$defs/N","minimum":` + literal + `}`,
+	} {
+		s, err := ParseSchema(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := newSchemaValidator(WithValidateLevel(ValidateLevelUltra), WithMaxSchemaSize(limit))
+		got, warn := v.CanonicalWithMaxAttempts(s, 20)
+		if got != `{"maximum":10,"minimum":2,"type":"integer"}` || warn == nil || strings.Contains(warn.Error(), "dropped") {
+			t.Fatalf("got %s, warning %v", got, warn)
+		}
+	}
+}
+
+func TestCanonicalRefExpansionFitsAfterIntegerRounding(t *testing.T) {
+	for _, count := range []int{2242, 2243, 2300, 2328} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			props := make(SchemaDict, count)
+			want := make(SchemaDict, count)
+			for i := 0; i < count; i++ {
+				key := fmt.Sprintf("p%d", i)
+				props[key] = SchemaDict{Ref: "#/$defs/N", Maximum: 10.0}
+				want[key] = SchemaDict{Type: Integer, Minimum: 2.0, Maximum: 10.0}
+			}
+			s := Schema{Type: Object, Properties: props, Defs: SchemaDict{
+				"N": SchemaDict{Type: Integer, Minimum: 1.5},
+			}}
+			expected, err := json.Marshal(Schema{Type: Object, Properties: want})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, warning := s.Canonical()
+			if got != string(expected) {
+				t.Fatalf("got %d bytes, want all %d fields in %d bytes; warning: %v", len(got), count, len(expected), warning)
+			}
+			if warning == nil || !strings.Contains(warning.Error(), "not a valid integer") || strings.Contains(warning.Error(), "size limit") {
+				t.Fatalf("expected only a rounding warning, got %v", warning)
+			}
+		})
+	}
+}
+
+func TestCanonicalRefBudgetAtLimit(t *testing.T) {
+	// A single copy fits exactly. Charging both the copy and its now-unused
+	// definition would cause the only upper bound to be dropped.
+	const limit = 120000
+	target := SchemaDict{Type: Integer, Minimum: 1.5, "description": ""}
+	s := Schema{
+		Type:       Object,
+		Defs:       SchemaDict{"N": target},
+		Properties: SchemaDict{"p": SchemaDict{Ref: "#/$defs/N", Maximum: 10.0}},
+	}
+	field := SchemaDict{Type: Integer, Minimum: 2.0, Maximum: 10.0, "description": ""}
+	want := SchemaDict{Type: Object, Properties: SchemaDict{"p": field}}
+	padding := strings.Repeat("a", limit-serializedSize(want))
+	target["description"], field["description"] = padding, padding
+	expected, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, warn := s.Canonical()
+	if len(got) != limit || got != string(expected) || warn == nil || strings.Contains(warn.Error(), "dropped") {
+		t.Fatalf("got %d bytes, want the complete %d-byte schema; warning: %v", len(got), limit, warn)
+	}
+}
+
+func TestRefBudgetRetainedDefinitionAndStableFallback(t *testing.T) {
+	// A plain reference keeps N alive. Only one of the three constrained
+	// references can be expanded without exceeding the limit.
+	target := SchemaDict{Type: Integer, Minimum: 2.0, "description": strings.Repeat("a", 256)}
+	props := SchemaDict{"keep": SchemaDict{Ref: "#/$defs/N"}}
+	for _, name := range []string{"c", "b", "a"} {
+		props[name] = SchemaDict{Ref: "#/$defs/N", Maximum: 10.0}
+	}
+	root := SchemaDict{Type: Object, Defs: SchemaDict{"N": target}, Properties: props}
+	before := deepCopyValue(root)
+	merged := mergeStricter(SchemaDict{Maximum: 10.0}, target)
+	// The retry can expand all three, but cannot remove the definition.
+	cost := serializedSize(merged) - serializedSize(props["a"])
+	limit := serializedSize(root) + 2*cost - 1
+	wantDropped := []string{"maximum at properties.b", "maximum at properties.c"}
+	for i := 0; i < 20; i++ {
+		got, dropped := inlineConflictingRefSiblings(root, limit)
+		if !reflect.DeepEqual(dropped, wantDropped) || serializedSize(got) > limit {
+			t.Fatalf("size %d, limit %d, dropped %v", serializedSize(got), limit, dropped)
+		}
+		out := got[Properties].(SchemaDict)
+		if !reflect.DeepEqual(out["a"], merged) || !reflect.DeepEqual(got[Defs], root[Defs]) {
+			t.Fatal("lost the first upper bound or a referenced definition")
+		}
+		for _, name := range []string{"keep", "b", "c"} {
+			if !reflect.DeepEqual(out[name], SchemaDict{Ref: "#/$defs/N"}) {
+				t.Fatalf("unexpected fallback for %s: %v", name, out[name])
+			}
+		}
+	}
+	if !reflect.DeepEqual(root, before) {
+		t.Fatal("inlining modified the input")
+	}
+}
+
+func TestCanonicalNestedRefBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		count       int
+		description int
+	}{
+		{"large_description", 2, 40000},
+		{"many_properties", 2000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := SchemaDict{Type: Integer, Minimum: 1.5}
+			if tc.description > 0 {
+				n["description"] = strings.Repeat("a", tc.description)
+			}
+			field := deepCopyValue(n).(SchemaDict)
+			field[Minimum], field[Maximum] = 2.0, 10.0
+			props, wantProps := SchemaDict{}, SchemaDict{}
+			for i := 0; i < tc.count; i++ {
+				key := fmt.Sprintf("p%d", i)
+				if tc.count == 2 {
+					key = []string{"p", "q"}[i]
+				}
+				props[key] = SchemaDict{Ref: "#/$defs/N", Maximum: 10.0}
+				wantProps[key] = field
+			}
+			root := Schema{
+				Type:       Object,
+				Defs:       SchemaDict{"N": n, "A": SchemaDict{Type: Object, Properties: props}},
+				Properties: SchemaDict{"x": SchemaDict{Ref: "#/$defs/A", AdditionalProperties: false}},
+			}
+			want, err := json.Marshal(SchemaDict{Type: Object, Properties: SchemaDict{
+				"x": SchemaDict{Type: Object, Properties: wantProps, AdditionalProperties: false},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, warn := root.Canonical()
+			if got != string(want) || warn == nil || strings.Contains(warn.Error(), "dropped") {
+				t.Fatalf("got %d bytes, want all constraints in %d bytes; warning: %v", len(got), len(want), warn)
+			}
+		})
+	}
+}
+
+func TestRefRetrySharedAndRecursiveDefinitions(t *testing.T) {
+	root := SchemaDict{
+		Type: Object,
+		Properties: SchemaDict{
+			"first":  SchemaDict{Ref: "#/$defs/A"},
+			"second": SchemaDict{Ref: "#/$defs/A"},
+		},
+		Defs: SchemaDict{
+			"A": SchemaDict{Type: Object, Properties: SchemaDict{
+				"next": SchemaDict{Ref: "#/$defs/A"},
+				"x":    SchemaDict{Ref: "#/$defs/Alias", Maximum: 10.0},
+			}},
+			"Alias": SchemaDict{Ref: "#/$defs/Bound"},
+			"Bound": SchemaDict{Ref: "#/$defs/N", Minimum: 3.0},
+			"N":     SchemaDict{Type: Integer, Minimum: 1.0},
+		},
+	}
+	before := deepCopyValue(root)
+	got, ok := retryInlineFromRoot(root, 1024)
+	if !ok || !reflect.DeepEqual(root, before) || !reflect.DeepEqual(got[Properties], root[Properties]) {
+		t.Fatal("retry failed or changed the shared references")
+	}
+	defs := got[Defs].(SchemaDict)
+	want := SchemaDict{Type: Object, Properties: SchemaDict{
+		"next": SchemaDict{Ref: "#/$defs/A"},
+		"x":    SchemaDict{Type: Integer, Minimum: 3.0, Maximum: 10.0},
+	}}
+	if len(defs) != 1 || !reflect.DeepEqual(defs["A"], want) {
+		t.Fatalf("unexpected definitions: %v", defs)
+	}
+}
+
+func TestRefAliasCycleStopsInlining(t *testing.T) {
+	root := SchemaDict{Defs: SchemaDict{
+		"A": SchemaDict{Ref: "#/$defs/B"},
+		"B": SchemaDict{Ref: "#/$defs/A"},
+	}}
+	node := SchemaDict{Ref: "#/$defs/A", Maximum: 10.0}
+	if _, _, ok := mergeableRefTarget(node, root); ok {
+		t.Fatal("cycle should not be inlined")
+	}
+}
+
+func TestCanonicalRefConflictThroughAliases(t *testing.T) {
+	for _, name := range []string{"N", "A", "B"} {
+		t.Run(name, func(t *testing.T) {
+			raw := fmt.Sprintf(`{
+				"$defs": {
+					"N": {"type":"string","enum":["foo"],"maxLength":12},
+					"A": {"$ref":"#/$defs/N"},
+					"B": {"$ref":"#/$defs/A"}
+				},
+				"type":"object",
+				"properties":{
+					"p":{"$ref":"#/$defs/%[1]s","type":"string","enum":["bar"],"minLength":2},
+					"q":{"type":"string","enum":["bar"],"anyOf":[{"$ref":"#/$defs/%[1]s"},{"type":"string","minLength":2}]}
+				}
+			}`, name)
+			s, err := ParseSchema(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, warn := s.Canonical()
+			if warn == nil || !strings.Contains(warn.Error(), "intersection is empty") {
+				t.Errorf("expected an enum conflict, got %v", warn)
+			}
+			// Only p's conflicting enum is removed. q's incompatible branch
+			// should be pruned just as it is for a direct reference.
+			out, err := ParseSchema(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := SchemaDict{
+				"p": SchemaDict{Type: String, MinLength: 2.0, MaxLength: 12.0},
+				"q": SchemaDict{AnyOf: SchemaList{SchemaDict{Type: String, Enum: SchemaList{"bar"}, MinLength: 2.0}}},
+			}
+			if !reflect.DeepEqual(out[Properties], want) {
+				t.Errorf("got %s, want properties %v", got, want)
+			}
+		})
+	}
+}
+
+func TestRefAliasConflictBeforeCanonical(t *testing.T) {
+	s, err := ParseSchema(`{
+		"$defs":{"N":{"type":"string","enum":["foo"]},"A":{"$ref":"#/$defs/N"}},
+		"type":"object","properties":{"p":{"$ref":"#/$defs/A","enum":["bar"]}}
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Direct Validate retains its original verdicts and error precedence.
+	for level, want := range map[ValidateLevel]string{
+		ValidateLevelLoose: "", ValidateLevelLite: "",
+		ValidateLevelStrict: "intersection is empty",
+		ValidateLevelUltra:  "not allowed at the same level as $ref",
+	} {
+		err := s.Validate(WithValidateLevel(level))
+		if (err == nil) != (want == "") || (err != nil && !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: got %v, want %q", level, err, want)
+		}
+	}
+
+	// The budget fallback must leave the conflicting enum for local repair.
+	if dropped := stripRefSiblings(SchemaDict(s), SchemaDict(s), nil); len(dropped) != 0 {
+		t.Fatalf("removed conflicting siblings before repair: %v", dropped)
+	}
+}
+
+func TestCanonicalRefConflictThroughRootAliases(t *testing.T) {
+	for _, ref := range []string{"#", "#/$defs/A", "#/$defs/B"} {
+		t.Run(ref, func(t *testing.T) {
+			s := Schema{
+				Type: Object,
+				Defs: SchemaDict{
+					"A": SchemaDict{Ref: "#"},
+					"B": SchemaDict{Ref: "#/$defs/A"},
+				},
+				Properties: SchemaDict{
+					"conflict": SchemaDict{Ref: ref, Type: String},
+					"child":    SchemaDict{Ref: ref, Type: Object},
+				},
+			}
+			got, warning := s.Canonical()
+			out, err := ParseSchema(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := SchemaDict{"conflict": SchemaDict{}, "child": SchemaDict{Ref: ref}}
+			if warning == nil || !reflect.DeepEqual(out[Properties], want) {
+				t.Fatalf("got %s, warning %v; want properties %v", got, warning, want)
+			}
+		})
 	}
 }
