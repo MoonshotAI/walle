@@ -586,3 +586,33 @@ func SimplifyNegativeVal(schema Schema, path schemaPath) Schema {
 
 	return schema
 }
+
+// simplifyFractionalBound rounds a lower bound up and an upper bound down.
+// The constrained values (integers, string lengths, array lengths) are integral,
+// so this keeps exactly the same set of allowed values as the fractional bound.
+func simplifyFractionalBound(keyword string) SimplifyFunc {
+	return func(schema Schema, path schemaPath) Schema {
+		current, err := resolveDictAtPath(schema, path)
+		if err != nil {
+			return make(Schema)
+		}
+		val, ok := current[keyword].(float64)
+		if !ok {
+			return make(Schema)
+		}
+		var rounded float64
+		switch keyword {
+		case Minimum, MinLength, MinItems:
+			rounded = math.Ceil(val)
+		case Maximum, MaxLength, MaxItems:
+			rounded = math.Floor(val)
+		default:
+			return make(Schema)
+		}
+		if rounded == 0 {
+			rounded = 0 // Normalize negative zero, e.g. ceil(-0.5).
+		}
+		current[keyword] = rounded
+		return schema
+	}
+}
