@@ -2,8 +2,10 @@ package walle
 
 // validationContext manages state during validation
 type validationContext struct {
-	SchemaRoot map[string]any      `json:"schema_root,omitempty"`
-	RefPaths   map[string]struct{} `json:"ref_paths,omitempty"`
+	canonical            bool
+	retainedBoundWarning error
+	SchemaRoot           map[string]any      `json:"schema_root,omitempty"`
+	RefPaths             map[string]struct{} `json:"ref_paths,omitempty"`
 }
 
 func newValidationContext() *validationContext {
@@ -20,4 +22,11 @@ func (c *validationContext) RaiseErrorWithSimplify(message string, path schemaPa
 	err := NewSchemaError(message, path.String(), simplifyFunc).(*SchemaError)
 	err.pathParts = append([]string(nil), path.Parts...)
 	return err
+}
+
+// Keep the first retained bound alongside any earlier repair warning.
+func (c *validationContext) retainBoundWarning(message string, path schemaPath) {
+	if c.retainedBoundWarning == nil {
+		c.retainedBoundWarning = c.RaiseError(message, path)
+	}
 }

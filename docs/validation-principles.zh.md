@@ -48,23 +48,27 @@
 | `$id` 不是字符串（`null` 除外） | `$id must be a string` |
 | 数值边界关键字的值是 `null` | `minItems must be an integer` / `minimum must be a number` 等 |
 
-规模上限同样在 `lite` 生效：整份 schema 120000 字节、嵌套 30 层、所有对象累计 3000 个属性键、单个 `enum` 1000 项、`anyOf` 500 个分支。
+规模上限同样在 `lite` 生效：整份 schema 120000 字节、嵌套 30 层、所有对象累计 3000 个属性键、单个 `enum` 1000 项、`anyOf` 500 个分支。直接校验按原有的 `float64` 数字写法计算大小。原始十进制边界很长时，`Canonical` 会先尝试取整等改写，再检查输出大小；输出仍超限时返回 `{}` 并告警。
 
-数值边界关键字（`minLength` `maxLength` `minimum` `maximum` `minItems` `maxItems`）的值不是整数或为负数时（`null` 除外），`lite` 放行并在改写时纠正，`strict` 及以上才拒绝。
+`Canonical` 对整数类型的 `minimum` 按原始十进制值向上取整，`maximum` 向下取整。若小数区间里没有整数（如 `[1.2, 1.8]`），`Canonical` 会保留原边界并返回告警，让原生引擎识别空区间。把这份结果再交给 `strict` 或 `ultra` 校验，仍会因为整数边界含小数而被拒绝。
+
+字符串长度和数组元素数量都向零截断。例如 `minItems: 0.5` 变成 `0`，长度区间 `[1.2, 1.8]` 变成 `[1, 1]`。截断后仍为负数的下限改为 `0`，上限改为 `2147483647`。若下限仍高于上限，`Canonical` 只删除这对长度或数量限制，保留类型、`items` 等约束。超出原生 32 位有符号整数转换范围的值保留原始 JSON 写法并告警。若之前已修复其他错误，告警会同时说明首个修复原因和首个保留原因。
+
+直接校验沿用 `float64` 精度。`lite` 允许小数边界；`strict` 和 `ultra` 拒绝在该精度下仍带小数的整数边界，以及非整数或负数的长度和数量限制。例如整数下限 `1.0000000000000000001` 在直接校验时等于 `1`，而 `Canonical` 按原文向上取整为 `2`。各类边界为 `null` 时，从 `lite` 开始就会拒绝。
 
 `title` 类型不对，以及 `$id` / `pattern` 为 `null` 时，`lite` 同样放行，`Canonical` 删掉该关键字，`strict` 及以上才拒绝。`pattern` / `$id` 的其它非字符串值仍从 `lite` 拒绝。`description` 不是字符串（含 `null`）仍从 `lite` 拒绝。
 
 ### 2.2 引用无法解析
 
-只支持指向本文档内部 `$defs` 的引用。
+支持引用根节点 `#` 和本文档内部的 `$defs`。
 
 | 情形 | 报错 |
 | --- | --- |
 | 外部、跨文件、URL 引用，如 `"$ref":"https://example.com/s.json"` | `references must start with #/$defs/` |
-| 指向 `#/$defs/` 以外的路径 | `references must start with #/$defs/` |
+| 除根节点 `#` 外，指向 `#/$defs/` 以外的路径 | `references must start with #/$defs/` |
 | 定义名为空，即 `"$ref":"#/$defs/"` | `definition name cannot be empty` |
 | 引用的定义不存在 | `invalid $ref path: ...` |
-| 用了 `$ref` 但整份 schema 没有 `$defs` | `$defs not found for reference: ...` |
+| 引用了 `#/$defs/...` 但整份 schema 没有 `$defs` | `$defs not found for reference: ...` |
 | `$defs` 的键名里有 `/` | `$defs property name 'a/b' cannot contain '/' character` |
 
 ### 2.3 没有任何数据能满足
@@ -75,7 +79,7 @@
 | --- | --- |
 | 必填属性构成引用环 | `detected infinite recursion without termination condition` |
 | 互相引用且每一跳都必填 | 同上 |
-| 数组自引用且 `minItems >= 1` | 同上 |
+| 数组自引用且生效的最小元素数至少为 1 | 同上 |
 
 ### 2.4 引用图过于复杂
 
@@ -98,6 +102,8 @@
 | `required` | 取并集 |
 | `properties` | 取并集；两侧都描述的属性按上面这些规则再合并一层 |
 | `description` `title` `pattern` 等其余关键字 | 以使用处的值为准 |
+
+`$ref` 同级合并和 `anyOf` 父层下推使用同一规则。对长度和数量，先按原生引擎的规则转换，再比较生效值。例如 `maxItems: -1.5` 的生效上限是 `2147483647`，与 `maxItems: 1` 合并时保留 `1`。整数字面量 `4294967296` 转成 32 位整数后为 `0`，因此它和 `minItems: 1` 合并时保留 `1`。选中的超范围值保留原始 JSON 写法。`minimum` 和 `maximum` 始终按精确十进制数比较。
 
 使用处要求 `minLength: 5`、定义里是 `1`，合并结果取 `5`，定义里的 `maxLength: 50` 一并带过来：
 
@@ -175,7 +181,8 @@
 分发规则：
 
 - **同名关键字按第三节的取严规则合并**，父层 `minLength: 20` 遇上分支的 `minLength: 10`，分支留下 20。
-- **和父层矛盾的分支直接删掉**，因为没有数据能走到它。父层 `"type":"string"` 配上 `[{"minLength":1},{"type":"integer"}]`，`integer` 那个分支消失。
+- **分支与父层的类型不兼容或枚举无交集时，删除该分支**，因为没有数据能走到它。父层 `"type":"string"` 配上 `[{"minLength":1},{"type":"integer"}]`，`integer` 那个分支消失。
+- 如果合并后字符串分支同时有 `minLength: 5` 和 `maxLength: 1`，Canonical 保留该分支，删除这两个长度限制。数组分支的元素数量上下限冲突时也同样处理。
 - **所有分支都被删掉时该字段清空为 `{}`**，这种 schema 本来就没有数据能满足。
 - **`description` / `title` 不分发**，留在父层，它们不是约束。
 
@@ -197,7 +204,7 @@
 | `enum` 里全部值都不合 `type` | `{"type":["null"],"enum":[false]}` | `{"type":["null"]}`，`enum` 整个消失 |
 | `enum` 没有 `type` | `{"enum":["a","b"]}` | `{"type":"string","enum":["a","b"]}`，值同属一种标量类型时推断补全 `type`；类型混杂或含非标量值时该字段退化为 `{}` |
 | `pattern` 没有 `type` | `{"pattern":"^a+$"}` | `{"type":"string","pattern":"^a+$"}`，pattern 只约束字符串，补全类型不改变接受集合 |
-| 下界大于上界 | `{"type":"string","minLength":10,"maxLength":2}` | `{}`，该字段失去全部约束 |
+| 长度或数量下界大于上界 | `{"type":"string","minLength":10,"maxLength":2}` | `{"type":"string"}`，只删除两条冲突限制 |
 | 多个 `type` 且带其他结构关键字 | `{"type":["string","integer"],"minLength":1}` | `{}`，该字段失去全部约束 |
 | `enum` 与定义的 `enum` 无交集 | `{"type":"string","enum":["x"],"$ref":"#/$defs/S"}`<br>`S = {"type":"string","enum":["y"],"minLength":9}` | `{"type":"string","minLength":9}`，只丢掉 `enum` |
 | `type` 与定义的 `type` 无交集 | `{"type":"string","minLength":3,"$ref":"#/$defs/S"}`<br>`S = {"type":"number","minimum":5}` | `{}`，该字段失去全部约束 |
@@ -212,7 +219,7 @@
 
 空字符串是个正常的属性名，规范没有限制 `properties` 的键，下游的约束引擎也能生成 `{"": ...}`，所以 `{"":{"type":"string"}}` 原样保留、`required: [""]` 也照常生效。它和别的名字走同一条规则：只有没在 `properties` 里声明时才会被剔除。
 
-第一张表的最后四行（下界大于上界、多个 `type`、两处 `enum` / `type` 无交集）`strict` 及以上级别会直接拒绝，因为它们都没有任何数据能满足。其余各行所有级别都放行。
+第一张表的最后四行（长度或数量下界大于上界、多个 `type`、两处 `enum` / `type` 无交集）`strict` 及以上级别会直接拒绝，因为它们都没有任何数据能满足。其余各行所有级别都放行。
 
 改写的取舍是**只丢掉矛盾的那一个关键字，两侧还能达成一致的部分留着**。`enum` 与定义的 `enum` 无交集那行，两侧都同意值是字符串，只是不同意是哪些字符串，所以 `type` 保留、`minLength` 按取严规则留下更大的 9，只有 `enum` 消失。
 
@@ -222,7 +229,9 @@
 
 ## 六、递归引用能不能用
 
-自引用本身是支持的。判据是**能否构造出有限的 JSON**，而不是有没有自引用。
+自引用能否通过，取决于**能否构造出有限的 JSON**。
+
+若每个对象都必须包含 `children` 数组，且每个元素都指回根对象，只有允许空数组才能结束递归。直接校验只有在输入的 `minItems` 为正且原生引擎要求至少一个元素时，才通过 `items` 检查数组递归。`Canonical` 按原生引擎的有效数量判断。例如自引用数组的 `minItems: -4294967295` 在 `lite` 通过；该值转换后为 `1`，因此 `Canonical` 返回 `{}` 并报告无限递归。`minItems: 0.5` 允许 `{"children":[]}`。整数字面量 `4294967297` 转成 32 位有符号整数后为 `1`，因此会报无限递归。超范围浮点数（如 `4294967297.0`）的转换结果依赖平台，建议使用 32 位范围内的整数。
 
 | 写法 | 判定 | 原因 |
 | --- | --- | --- |
@@ -256,6 +265,6 @@
 | `$defs` 里无 `type`、只带 `enum` / `pattern` 的定义被 `$ref` 引用 | 拒绝 | 放行 |
 | 对象结构能收尾，但同级 `anyOf` / `$ref` 只能走到必填属性成环 | 放行 | 拒绝 |
 | 必填属性成环，且同级有 `additionalProperties` | 取决于关键字遍历顺序，随机放行或拒绝 | 始终拒绝 |
-| 下界大于上界 | 放行，改写时删掉两个边界 | `lite` 放行但该字段退化为 `{}`，`strict` 及以上拒绝 |
+| 下界大于上界 | 放行，改写时删掉两个边界 | `lite` 放行，`strict` 及以上拒绝。改写时长度和数量冲突只删除两个边界，`number` 的数值下限大于上限时，该字段退化为 `{}`。`integer` 的上下界均为整数且下限大于上限时也退化为 `{}`；若边界含小数且区间内没有整数，则保留原始边界并告警 |
 
 改写结果还有一处普遍变化：过去只要 schema 里有一处需要改写，`Canonical` 就可能返回空的 `{}`、丢掉整份约束；现在只有出问题的那个字段会退化，其余部分完整保留。

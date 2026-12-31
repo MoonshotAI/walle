@@ -48,23 +48,25 @@ Everything below is rejected by `lite` (the interface default).
 | `$id` is not a string (`null` excluded) | `$id must be a string` |
 | A numeric bound keyword is `null` | `minItems must be an integer` / `minimum must be a number` etc. |
 
-Size limits also apply at `lite`: 120000 bytes per schema, 30 levels of nesting, 3000 property keys across all objects, 1000 items per `enum`, and 500 `anyOf` branches.
+Size limits also apply at `lite`: 120000 bytes per schema, 30 levels of nesting, 3000 property keys across all objects, 1000 items per `enum`, and 500 `anyOf` branches. Direct validation measures numeric literals at their historical `float64` precision. When an exact decimal makes the schema exceed the size limit, `Canonical` can round integer bounds before measuring its output. If the output still exceeds the limit, it returns `{}` with a warning.
 
-When a numeric bound keyword (`minLength` `maxLength` `minimum` `maximum` `minItems` `maxItems`) has a non-integer or negative value (`null` excluded), `lite` accepts it and the rewrite corrects it; `strict` and above reject it.
+For integer schemas, `Canonical` rounds `minimum` up and `maximum` down using their JSON decimal values. If fractional bounds leave no admissible integer, it returns the original bounds with a warning so the native engine can enforce the empty interval. Direct `strict` and `ultra` validation reject integer bounds that are fractional at `float64` precision. For example, they read `1.0000000000000000001` as `1`, while `Canonical` rounds that minimum up to `2`.
+
+For strings and arrays, the native engine truncates fractional counts toward zero. For example, `minItems: 0.5` becomes `0`, and `minLength: 1.2, maxLength: 1.8` becomes `1, 1`. A negative truncated lower bound becomes zero and a negative truncated upper bound becomes `2147483647`. When the lower count still exceeds the upper count, `Canonical` drops both limits and keeps the type, `items`, and other constraints. Counts outside the native 32-bit integer conversion range retain their JSON literals with a warning. When a prior repair also triggered a warning, the result includes both the first repair and the first retained bound. `lite` accepts fractional bounds, and a JSON null bound is an error from `lite` upwards.
 
 A mistyped `title`, and a `null` `$id` or `pattern`, are also accepted by `lite` and dropped by `Canonical`; `strict` and above reject them. Other non-string `$id` / `pattern` values are still rejected from `lite`. A non-string `description` (including `null`) is still rejected from `lite`.
 
 ### 2.2 References that cannot be resolved
 
-Only references pointing at `$defs` inside this document are supported.
+References can point to the root `#` or to a definition in this document’s `$defs`.
 
 | Case | Error |
 | --- | --- |
 | External, cross-file, or URL reference, e.g. `"$ref":"https://example.com/s.json"` | `references must start with #/$defs/` |
-| Points at a path outside `#/$defs/` | `references must start with #/$defs/` |
+| Points outside `#/$defs/` and is not the root `#` | `references must start with #/$defs/` |
 | Empty definition name, i.e. `"$ref":"#/$defs/"` | `definition name cannot be empty` |
 | The referenced definition does not exist | `invalid $ref path: ...` |
-| Uses `$ref` but the schema has no `$defs` at all | `$defs not found for reference: ...` |
+| References `#/$defs/...` but the schema has no `$defs` | `$defs not found for reference: ...` |
 | A `$defs` key contains `/` | `$defs property name 'a/b' cannot contain '/' character` |
 
 ### 2.3 Nothing can ever satisfy it
@@ -75,7 +77,7 @@ Only non-terminating recursion falls into this category. Contradictory `type` / 
 | --- | --- |
 | Required properties form a reference cycle | `detected infinite recursion without termination condition` |
 | Mutual references where every hop is required | Same as above |
-| Array self-reference with `minItems >= 1` | Same as above |
+| Array self-reference with an effective minimum of at least one item | Same as above |
 
 ### 2.4 The reference graph is too complex
 
@@ -98,6 +100,8 @@ Honest schemas stay orders of magnitude below the budget; only deliberately craf
 | `required` | Union |
 | `properties` | Union; a property described on both sides is merged one level deeper by the rules above |
 | `description` `title` `pattern` and all other keywords | The use site's value wins |
+
+The same rules apply when distributing parent constraints into `anyOf` branches. Compare length and item limits after native conversion. For example, `maxItems: -1.5` becomes `2147483647`, so `maxItems: 1` wins. The integer literal `4294967296` narrows to `0`, so `minItems: 1` wins against it. A selected out-of-range count keeps its JSON spelling. Numeric `minimum` and `maximum` use exact decimal comparisons.
 
 The use site asks for `minLength: 5` while the definition says `1`; the merged result keeps `5`, and the definition's `maxLength: 50` comes along:
 
@@ -175,7 +179,8 @@ Rewritten as:
 Distribution rules:
 
 - **Same-name keywords merge by the stricter-wins rules of section 3**: a parent `minLength: 20` meeting a branch's `minLength: 10` leaves the branch with 20.
-- **A branch that contradicts the parent is dropped**, because no instance can ever reach it. A parent `"type":"string"` over `[{"minLength":1},{"type":"integer"}]` makes the `integer` branch disappear.
+- **A branch with an incompatible type or disjoint enum is dropped**, because no instance can ever reach it. A parent `"type":"string"` over `[{"minLength":1},{"type":"integer"}]` makes the `integer` branch disappear.
+- If merging produces `minLength: 5` and `maxLength: 1` on a string branch, Canonical keeps the branch and removes both limits. The same rule applies to conflicting item counts on an array branch.
 - **When every branch is dropped the field is emptied to `{}`** — such a schema had no satisfying instance to begin with.
 - **`description` / `title` are not distributed**; they stay at the parent level because they are not constraints.
 
@@ -197,7 +202,7 @@ Contradictions count when a branch uses `$ref` too: a parent `"type":"string"` o
 | Every `enum` value is ruled out by `type` | `{"type":["null"],"enum":[false]}` | `{"type":["null"]}` — the whole `enum` disappears |
 | `enum` without `type` | `{"enum":["a","b"]}` | `{"type":"string","enum":["a","b"]}` — the type is inferred when all values share one scalar type; mixed or non-scalar values empty the field instead |
 | `pattern` without `type` | `{"pattern":"^a+$"}` | `{"type":"string","pattern":"^a+$"}` — a pattern only constrains strings, so filling in the type changes nothing |
-| Lower bound above upper bound | `{"type":"string","minLength":10,"maxLength":2}` | `{}` — the field loses all constraints |
+| Lower count above upper count | `{"type":"string","minLength":10,"maxLength":2}` | `{"type":"string"}` keeps the type and removes both limits |
 | Multiple `type`s plus other structural keywords | `{"type":["string","integer"],"minLength":1}` | `{}` — the field loses all constraints |
 | `enum` has no overlap with the definition's `enum` | `{"type":"string","enum":["x"],"$ref":"#/$defs/S"}`<br>`S = {"type":"string","enum":["y"],"minLength":9}` | `{"type":"string","minLength":9}` — only the `enum` is dropped |
 | `type` has no overlap with the definition's `type` | `{"type":"string","minLength":3,"$ref":"#/$defs/S"}`<br>`S = {"type":"number","minimum":5}` | `{}` — the field loses all constraints |
@@ -222,7 +227,9 @@ A full clash between `enum` and a sibling `type` is a compromise: one of the two
 
 ## 6. Can recursive references be used
 
-Self-reference itself is supported. The criterion is **whether a finite JSON document can be constructed**, not whether self-reference exists.
+A recursive reference passes if **a finite JSON document can be constructed**.
+
+Suppose each object requires a `children` array whose elements refer back to the root. Recursion ends only if the array can be empty. Direct validation follows the recursive items only if the input minimum is positive and the native counts require at least one item. `Canonical` uses the native counts directly. For example, a self-reference with `minItems: -4294967295` passes `lite`. It narrows to `1`, so `Canonical` returns `{}` with an infinite-recursion warning. With `minItems: 0.5`, `{"children":[]}` is valid. The integer literal `4294967297` narrows to signed 32-bit `1`, so recursion cannot end. Out-of-range floating-point literals such as `4294967297.0` have platform-dependent conversions. Use counts within the signed 32-bit range for portable results.
 
 | Construct | Verdict | Reason |
 | --- | --- | --- |
@@ -256,6 +263,6 @@ Self-reference itself is supported. The criterion is **whether a finite JSON doc
 | A `$defs` definition without `type` carrying only `enum` / `pattern`, referenced through `$ref` | Rejected | Accepted |
 | An object whose structure terminates but whose `anyOf` / `$ref` sibling can only reach a required cycle | Accepted | Rejected |
 | A required cycle next to a sibling `additionalProperties` | Accepted or rejected depending on key order (random) | Always rejected |
-| Lower bound above upper bound | Accepted; both bounds were deleted on rewrite | `lite` accepts but degrades the field to `{}`; `strict` and above reject |
+| Lower bound above upper bound | Accepted on input and both bounds removed on rewrite | `lite` accepts and `strict` and above reject. Rewriting drops conflicting count limits only. For `number`, reversed numeric bounds reduce the field to `{}`. For `integer`, reversed integral bounds also reduce it to `{}`; a fractional interval containing no integer keeps its original bounds with a warning. |
 
 There is one more pervasive change in rewrite results: previously, a single spot needing a rewrite could make `Canonical` return an empty `{}` and lose the whole set of constraints; now only the field at fault degrades, and everything else is preserved intact.

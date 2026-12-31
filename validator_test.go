@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -830,25 +831,26 @@ func TestRefTerminationDistinguishesFiniteFromInfiniteRecursion(t *testing.T) {
 	}
 }
 
-// A lower bound above its upper bound cannot be satisfied by any instance. lite
-// keeps accepting such schemas so that existing callers do not start failing,
-// but strict and above reject them, and Canonical degrades the offending
-// subschema to {} rather than deleting the bounds -- deleting them would turn
-// "impossible" into "anything goes".
+// Strict validation rejects conflicts. Canonical follows the native count
+// rules for strings and arrays, keeping the type and unrelated constraints.
 func TestBoundConflictsRejectedFromStrictUpwards(t *testing.T) {
 	cases := []struct {
 		name   string
 		schema string
+		want   string
 	}{
 		{
+			want:   `{"type":"string"}`,
 			name:   "minLength above maxLength",
 			schema: `{"type":"object","properties":{"a":{"type":"string","minLength":10,"maxLength":2}}}`,
 		},
 		{
+			want:   `{}`,
 			name:   "minimum above maximum",
 			schema: `{"type":"object","properties":{"a":{"type":"integer","minimum":10,"maximum":2}}}`,
 		},
 		{
+			want:   `{"type":"array","items":{"type":"string"}}`,
 			name:   "minItems above maxItems",
 			schema: `{"type":"object","properties":{"a":{"type":"array","minItems":10,"maxItems":2,"items":{"type":"string"}}}}`,
 		},
@@ -879,10 +881,9 @@ func TestBoundConflictsRejectedFromStrictUpwards(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to parse schema: %v", err)
 			}
-			result, _ := schema.Canonical()
-			if !strings.Contains(result, `"a":{}`) {
-				t.Errorf("expected the property to degrade to {}, got %s", result)
-			}
+			result, warning := schema.Canonical()
+			require.ErrorContains(t, warning, "cannot be greater than")
+			require.JSONEq(t, `{"type":"object","properties":{"a":`+tc.want+`}}`, result)
 		})
 	}
 }
@@ -1671,4 +1672,218 @@ func TestRefTerminationIndependentOfKeyOrder(t *testing.T) {
 		require.Error(t, err, "run %d accepted a non-terminating required property", i)
 		require.Contains(t, err.Error(), "infinite recursion")
 	}
+}
+
+func TestRecursiveArrayItemBounds(t *testing.T) {
+	const cycle = "infinite recursion without termination condition"
+	const fractional = "not a valid integer"
+	for name, template := range map[string]string{
+		"root": `{"type":"object","required":["children"],"properties":{"children":{"type":"array","items":{"$ref":"#"},%s}}}`,
+		"defs": `{"$defs":{"N":{"type":"array","items":{"$ref":"#/$defs/N"},%s}},"$ref":"#/$defs/N"}`,
+	} {
+		for _, tc := range []struct {
+			bounds, lite, strict string
+		}{
+			{`"minItems":0`, "", ""},
+			{`"minItems":0.5`, "", fractional},
+			{`"minItems":1`, cycle, cycle},
+			{`"minItems":1.5`, cycle, fractional},
+			{`"minItems":2147483647`, cycle, cycle},
+			{`"minItems":2147483648`, "", ""},
+			{`"minItems":4294967296`, "", ""},
+			{`"minItems":4294967297`, cycle, cycle},
+			{`"minItems":9007199254740993`, cycle, cycle},
+			{`"minItems":4294967297,"maxItems":4294967296`, "", "cannot be greater than"},
+		} {
+			t.Run(name+"/"+tc.bounds, func(t *testing.T) {
+				raw := fmt.Sprintf(template, tc.bounds)
+				for _, level := range []ValidateLevel{ValidateLevelLite, ValidateLevelStrict, ValidateLevelUltra} {
+					s, err := ParseSchema(raw)
+					require.NoError(t, err)
+					want := tc.strict
+					if level == ValidateLevelLite {
+						want = tc.lite
+					}
+					err = s.Validate(WithValidateLevel(level))
+					if want == "" {
+						require.NoError(t, err, level)
+					} else {
+						require.ErrorContains(t, err, want, level)
+					}
+				}
+				s, err := ParseSchema(raw)
+				require.NoError(t, err)
+				got, warning := s.Canonical()
+				if tc.lite == cycle {
+					require.Equal(t, "{}", got)
+					require.ErrorContains(t, warning, cycle)
+				} else {
+					require.JSONEq(t, strings.Replace(raw, "0.5", "0", 1), got)
+				}
+			})
+		}
+	}
+}
+
+func TestRecursiveArrayFromGoSchema(t *testing.T) {
+	s := Schema{Type: Array, MinItems: float64(4294967297), Items: SchemaDict{Ref: "#"}}
+	require.ErrorContains(t, s.Validate(WithValidateLevel(ValidateLevelLite)), "infinite recursion")
+}
+
+func TestCanonicalCountConflictsAndWarnings(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`{"type":"string","minLength":5,"maxLength":2.5,"description":"x"}`, `{"type":"string","description":"x"}`},
+		{`{"type":"array","minItems":5,"maxItems":2.5,"items":{"type":"string"}}`, `{"type":"array","items":{"type":"string"}}`},
+		{`{"type":"string","minLength":2.9,"maxLength":2.1}`, `{"type":"string","minLength":2,"maxLength":2}`},
+	} {
+		s, err := ParseSchema(tc.raw)
+		require.NoError(t, err)
+		got, warning := s.Canonical()
+		require.Error(t, warning)
+		require.JSONEq(t, tc.want, got)
+	}
+	s, err := ParseSchema(`{"type":["integer","integer"],"minimum":1.2,"maximum":1.8}`)
+	require.NoError(t, err)
+	got, warning := s.Canonical()
+	require.True(t, IsSchemaError(warning))
+	require.ErrorContains(t, warning, "duplicate types")
+	require.ErrorContains(t, warning, "integer interval contains no integer")
+	require.JSONEq(t, `{"type":["integer"],"minimum":1.2,"maximum":1.8}`, got)
+	out, err := ParseSchema(got)
+	require.NoError(t, err)
+	for _, level := range []ValidateLevel{ValidateLevelStrict, ValidateLevelUltra} {
+		require.ErrorContains(t, out.Validate(WithValidateLevel(level)), "not a valid integer")
+	}
+}
+
+func TestCompareMalformedBounds(t *testing.T) {
+	for _, bad := range []any{nil, "3", false, json.Number("invalid"), math.NaN(), math.Inf(1)} {
+		_, ok := compareBounds(bad, 0.0)
+		require.False(t, ok)
+		_, ok = compareBounds(0.0, bad)
+		require.False(t, ok)
+		require.Equal(t, -1.0, stricterBound(bad, -1.0, true))
+		require.Equal(t, 1.0, stricterBound(1.0, bad, false))
+	}
+}
+
+func TestCanonicalMixedIntegerBoundKeepsSiblings(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`{"type":"object","properties":{"keep":{"type":"string"},"x":{"type":["integer","number"],"enum":[1,2],"minimum":1.5}}}`, `{"type":"object","properties":{"keep":{"type":"string"},"x":{}}}`},
+		{`{"anyOf":[{"type":["number","integer"],"enum":[1,2],"maximum":2.5},{"type":"string"}]}`, `{"anyOf":[{},{"type":"string"}]}`},
+	} {
+		s, err := ParseSchema(tc.raw)
+		require.NoError(t, err)
+		got, warning := s.Canonical()
+		require.Error(t, warning)
+		require.JSONEq(t, tc.want, got)
+	}
+}
+
+func TestLocalRefPreservesExactBounds(t *testing.T) {
+	for _, raw := range []string{
+		`{"definitions":{"N":{"type":"integer","minimum":1.0000000000000000001}},"$ref":"#/definitions/N"}`,
+		`{"components":{"schemas":{"N":{"type":"integer","minimum":1.0000000000000000001}}},"$ref":"#/components/schemas/N"}`,
+		`{"custom":[{"a/b":{"type":"integer","minimum":1.0000000000000000001}}],"$ref":"#/custom/0/a~1b"}`,
+	} {
+		s, err := ParseSchema(raw)
+		require.NoError(t, err)
+		require.NoError(t, s.Validate(WithValidateLevel(ValidateLevelStrict)))
+		got, _ := s.Canonical()
+		require.JSONEq(t, `{"type":"integer","minimum":2}`, got)
+	}
+
+	// Only the referenced schema carries exact bounds. An instance stored in its
+	// default and an unreferenced object in the same container keep float64s.
+	parsed, err := ParseSchema(`{"defs":[{"minimum":1.0000000000000000001,"default":{"minimum":1.0000000000000000001}},{"minimum":1.0000000000000000001}],"$ref":"#/defs/0"}`)
+	require.NoError(t, err)
+	require.Equal(t, "#/defs/0", parsed[Ref])
+	objects := parsed["defs"].(SchemaList)
+	target := objects[0].(SchemaDict)
+	require.Equal(t, json.Number("1.0000000000000000001"), target[Minimum])
+	require.Equal(t, 1.0, target[Default].(SchemaDict)[Minimum])
+	require.Equal(t, 1.0, objects[1].(SchemaDict)[Minimum])
+
+	s, err := ParseSchema(`{"definitions":{"N":{"type":"array","minItems":9007199254740993,"items":{"$ref":"#/definitions/N"}}},"$ref":"#/definitions/N"}`)
+	require.NoError(t, err)
+	require.ErrorContains(t, s.Validate(WithValidateLevel(ValidateLevelLite)), "infinite recursion")
+	got, warning := s.Canonical()
+	require.Equal(t, "{}", got)
+	require.ErrorContains(t, warning, "infinite recursion")
+}
+
+func TestCountConflictAboveFloatPrecision(t *testing.T) {
+	for _, raw := range []string{
+		`{"type":"string","minLength":9007199254740993,"maxLength":9007199254740992}`,
+		`{"type":"array","items":{"type":"string"},"minItems":9007199254740993,"maxItems":9007199254740992}`,
+	} {
+		s, err := ParseSchema(raw)
+		require.NoError(t, err)
+		for _, level := range []ValidateLevel{ValidateLevelStrict, ValidateLevelUltra} {
+			require.NoError(t, s.Validate(WithValidateLevel(level)))
+		}
+		require.NoError(t, s.Validate(WithValidateLevel(ValidateLevelLite)))
+		got, warning := s.Canonical()
+		require.ErrorContains(t, warning, "outside native int range")
+		out, err := ParseSchema(got)
+		require.NoError(t, err)
+		require.Equal(t, s, out)
+	}
+}
+
+func TestDirectValidationOfNegativeRecursiveCount(t *testing.T) {
+	raw := `{"type":"array","minItems":-4294967295,"items":{"$ref":"#"}}`
+	s, err := ParseSchema(raw)
+	require.NoError(t, err)
+	for _, level := range []ValidateLevel{ValidateLevelLoose, ValidateLevelLite} {
+		require.NoError(t, s.Validate(WithValidateLevel(level)), level)
+	}
+	got, warning := s.Canonical()
+	require.Equal(t, "{}", got)
+	require.ErrorContains(t, warning, "infinite recursion")
+}
+
+func TestSchemaSizeWithRetainedNumericLiteral(t *testing.T) {
+	const size = 64
+	// Use number so the boundary itself is valid at all validation levels.
+	raw := `{"type":"number","minimum":1.` + strings.Repeat("0", size) + `1}`
+	s, err := ParseSchema(raw)
+	require.NoError(t, err)
+	over, err := ParseSchema(`{"type":"number","description":"` + strings.Repeat("x", size) + `","minimum":1.0000000000000000001}`)
+	require.NoError(t, err)
+	for _, level := range []ValidateLevel{ValidateLevelLite, ValidateLevelStrict, ValidateLevelUltra} {
+		opts := []SchemaValidatorOption{WithValidateLevel(level), WithMaxSchemaSize(size)}
+		require.NoError(t, s.Validate(opts...), level)
+		require.ErrorContains(t, over.Validate(opts...), "schema exceeds maximum allowed size")
+	}
+	v := newSchemaValidator(WithValidateLevel(ValidateLevelUltra), WithMaxSchemaSize(size))
+	got, warning := v.CanonicalWithMaxAttempts(s, 20)
+	require.Equal(t, "{}", got)
+	require.ErrorContains(t, warning, "schema exceeds maximum allowed size")
+	require.Contains(t, s[Minimum].(json.Number).String(), strings.Repeat("0", size))
+}
+
+func TestLongIntegerBoundFitsAfterSimplification(t *testing.T) {
+	const size = 96
+	raw := `{"type":"object","properties":{"keep":{"type":"string"},"x":{"type":"integer","minimum":1.` + strings.Repeat("0", size) + `1}}}`
+	s, err := ParseSchema(raw)
+	require.NoError(t, err)
+	for _, level := range []ValidateLevel{ValidateLevelLoose, ValidateLevelLite, ValidateLevelStrict, ValidateLevelUltra} {
+		require.NoError(t, s.Validate(WithValidateLevel(level), WithMaxSchemaSize(size)), level)
+	}
+	v := newSchemaValidator(WithValidateLevel(ValidateLevelUltra), WithMaxSchemaSize(size))
+	got, warning := v.CanonicalWithMaxAttempts(s, 20)
+	require.Error(t, warning)
+	require.JSONEq(t, `{"type":"object","properties":{"keep":{"type":"string"},"x":{"type":"integer","minimum":2}}}`, got)
+}
+
+func TestDirectNumericRangeComparedAtInputPrecision(t *testing.T) {
+	s, err := ParseSchema(`{"type":"number","minimum":1.0000000000000000001,"maximum":1}`)
+	require.NoError(t, err)
+	for _, level := range []ValidateLevel{ValidateLevelLoose, ValidateLevelLite, ValidateLevelStrict, ValidateLevelUltra} {
+		require.NoError(t, s.Validate(WithValidateLevel(level)), level)
+	}
+	got, warning := s.Canonical()
+	require.Equal(t, "{}", got)
+	require.ErrorContains(t, warning, "cannot be greater than")
 }

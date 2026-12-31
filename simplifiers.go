@@ -1,6 +1,7 @@
 package walle
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -89,50 +90,6 @@ func removeAtPath(schema Schema, path schemaPath, targetKey string, mustExist bo
 	}
 
 	delete(current, targetKey)
-	return nil
-}
-
-func removeDuplicateArrayItem(schema Schema, path schemaPath) error {
-	current := schema
-	parts := path.Parts
-
-	if len(parts) > 1 {
-		for i := 0; i < len(parts)-1; i++ {
-			part := parts[i]
-			// exact keys win, so a property named "p{0}" is not read as an index
-			if next, ok := current[part].(SchemaDict); ok {
-				current = next
-			} else if next, err := resolveIndexedPathPart(current, part); err == nil {
-				current = next
-			} else {
-				return fmt.Errorf("invalid path: %s", path.String())
-			}
-		}
-	}
-
-	// backup
-	targetKey := parts[len(parts)-1]
-
-	// use map to remove duplicate items
-	if array, ok := current[targetKey].(SchemaList); ok {
-		seen := make(map[string]bool)
-		uniqueItems := make(SchemaList, 0)
-
-		for _, item := range array {
-			if itemStr, ok := item.(string); ok {
-				if !seen[itemStr] {
-					seen[itemStr] = true
-					uniqueItems = append(uniqueItems, item)
-				}
-			}
-		}
-
-		// write back
-		current[targetKey] = uniqueItems
-	} else {
-		return fmt.Errorf("path '%s' does not point to an array", path.String())
-	}
-
 	return nil
 }
 
@@ -370,10 +327,8 @@ func SimplifyRemovePattern(schema Schema, path schemaPath) Schema {
 	return schema
 }
 
-// SimplifyDegradeEnclosingSchema empties the schema that holds the keyword at
-// path. Used when a keyword combination is unsatisfiable: dropping the individual
-// bounds would turn "impossible" into "anything goes", which is a far bigger
-// change in meaning than leaving the field unconstrained on purpose.
+// SimplifyDegradeEnclosingSchema clears the node enclosing a keyword.
+// Kept for compatibility with existing simplifier callbacks.
 func SimplifyDegradeEnclosingSchema(schema Schema, path schemaPath) Schema {
 	return SimplifyRemoveParentSchema(schema, path.Parent())
 }
@@ -436,13 +391,40 @@ func SimplifyRemoveAnyOf(schema Schema, path schemaPath) Schema {
 	return schema
 }
 
-func SimplifyRemoveDuplicateType(schema Schema, path schemaPath) Schema {
-	err := removeDuplicateArrayItem(schema, path)
-	if err != nil {
-		return make(Schema)
-	}
-
+// SimplifyRemoveDuplicateType repairs both list keywords in one pass so a
+// schema with many affected branches cannot exhaust the validation budget.
+func SimplifyRemoveDuplicateType(schema Schema, _ schemaPath) Schema {
+	deduplicateSchemaLists(schema)
 	return schema
+}
+
+func deduplicateSchemaLists(node SchemaDict) {
+	for _, key := range []string{Type, Required} {
+		items, ok := node[key].(SchemaList)
+		if !ok || len(items) < 2 {
+			continue
+		}
+		seen := make(map[string]bool, len(items))
+		unique := make(SchemaList, 0, len(items))
+		for _, item := range items {
+			name, ok := item.(string)
+			if !ok {
+				// Let the keyword validator handle malformed lists.
+				unique = nil
+				break
+			}
+			if !seen[name] {
+				seen[name] = true
+				unique = append(unique, name)
+			}
+		}
+		if unique != nil && len(unique) < len(items) {
+			node[key] = unique
+		}
+	}
+	for _, child := range childSchemas(node) {
+		deduplicateSchemaLists(child)
+	}
 }
 
 func SimplifyRemoveParentSchema(schema Schema, path schemaPath) Schema {
@@ -554,65 +536,95 @@ func SimplifyRemoveDefsEmptySubSchema(schema Schema, path schemaPath) Schema {
 	return schema
 }
 
+// SimplifyNegativeVal is retained for callers using the exported callback.
+// It applies native count truncation and negative-limit defaults at one node.
+// Canonical repairs all affected nodes together via simplifyIntegralBounds.
 func SimplifyNegativeVal(schema Schema, path schemaPath) Schema {
 	current, err := extractSubSchema(schema, path)
 	if err != nil {
 		return make(Schema)
 	}
 
-	if minLength, ok := current[MinLength]; ok {
-		if val, ok := minLength.(float64); ok && val < 0 {
-			current[MinLength] = 0.0
-		}
-	}
-
-	if maxLength, ok := current[MaxLength]; ok {
-		if val, ok := maxLength.(float64); ok && val < 0 {
-			current[MaxLength] = float64(math.MaxInt64)
-		}
-	}
-
-	if minItems, ok := current[MinItems]; ok {
-		if val, ok := minItems.(float64); ok && val < 0 {
-			current[MinItems] = 0.0
-		}
-	}
-
-	if maxItems, ok := current[MaxItems]; ok {
-		if val, ok := maxItems.(float64); ok && val < 0 {
-			current[MaxItems] = float64(math.MaxInt64)
-		}
-	}
-
+	repairLengthBounds(current, MinLength, MaxLength)
+	repairLengthBounds(current, MinItems, MaxItems)
 	return schema
 }
 
-// simplifyFractionalBound rounds a lower bound up and an upper bound down.
-// The constrained values (integers, string lengths, array lengths) are integral,
-// so this keeps exactly the same set of allowed values as the fractional bound.
-func simplifyFractionalBound(keyword string) SimplifyFunc {
-	return func(schema Schema, path schemaPath) Schema {
-		current, err := resolveDictAtPath(schema, path)
-		if err != nil {
-			return make(Schema)
+// Fixing one bound per validation can exhaust Canonical's retry budget and
+// discard the whole schema. Repair all integral ranges on the first error.
+func simplifyIntegralBounds(schema Schema, _ schemaPath) Schema {
+	repairIntegralBounds(schema)
+	return schema
+}
+
+func repairIntegralBounds(node SchemaDict) {
+	switch boundSchemaType(node[Type]) {
+	case Integer:
+		if !emptyDecimalIntegerRange(node[Minimum], node[Maximum]) {
+			for _, key := range []string{Minimum, Maximum} {
+				if n, ok := node[key]; ok {
+					node[key] = roundedIntegerBound(n, key == Minimum)
+				}
+			}
 		}
-		val, ok := current[keyword].(float64)
-		if !ok {
-			return make(Schema)
+	case String:
+		repairLengthBounds(node, MinLength, MaxLength)
+	case Array:
+		repairLengthBounds(node, MinItems, MaxItems)
+	}
+	for _, child := range childSchemas(node) {
+		repairIntegralBounds(child)
+	}
+}
+
+func roundedIntegerBound(value any, lower bool) any {
+	switch v := value.(type) {
+	case json.Number:
+		d := splitBound(string(v))
+		if d.fractional() {
+			return d.integerBound(lower)
 		}
-		var rounded float64
-		switch keyword {
-		case Minimum, MinLength, MinItems:
-			rounded = math.Ceil(val)
-		case Maximum, MaxLength, MaxItems:
-			rounded = math.Floor(val)
-		default:
-			return make(Schema)
+	case float64:
+		rounded := math.Floor(v)
+		if lower {
+			rounded = math.Ceil(v)
 		}
 		if rounded == 0 {
-			rounded = 0 // Normalize negative zero, e.g. ceil(-0.5).
+			return 0.0
 		}
-		current[keyword] = rounded
-		return schema
+		return rounded
+	}
+	return value
+}
+
+func emptyDecimalIntegerRange(minimum, maximum any) bool {
+	lo, ok := schemaBoundFloat(minimum)
+	if !ok {
+		return false
+	}
+	hi, ok := schemaBoundFloat(maximum)
+	if !ok {
+		return false
+	}
+	if !fractionalIntegerBound(minimum, lo) && !fractionalIntegerBound(maximum, hi) {
+		return false // Existing integral conflicts follow the usual validation rules.
+	}
+	order, ok := compareBounds(roundedIntegerBound(minimum, true), roundedIntegerBound(maximum, false))
+	return ok && order > 0
+}
+
+func repairLengthBounds(node SchemaDict, lower, upper string) {
+	for _, key := range []string{lower, upper} {
+		value, ok := schemaBoundFloat(node[key])
+		if !ok || outsideNativeCount(value) {
+			continue
+		}
+		if count, ok := effectiveCount(node[key], key == lower); ok && float64(count) != value {
+			node[key] = float64(count)
+		}
+	}
+	if lengthBoundsConflict(node[lower], node[upper], true) {
+		delete(node, lower)
+		delete(node, upper)
 	}
 }
