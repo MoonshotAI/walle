@@ -241,8 +241,12 @@ func (u *validateUtils) ResolveSubschema(root SchemaDict, resolvePath schemaPath
 	parts := resolvePath.Parts
 
 	for _, part := range parts {
+		// A key present in the schema wins over the anyOf{index} reading, so
+		// property names such as "{x}" or "anyOf{0}" resolve as plain keys.
+		_, isPlainKey := current[part].(SchemaDict)
+
 		// Handle anyOf{index} pattern
-		if strings.Contains(part, "{") && strings.Contains(part, "}") {
+		if !isPlainKey && strings.Contains(part, "{") && strings.Contains(part, "}") {
 			baseParts := strings.Split(part, "{")
 			if len(baseParts) < 2 {
 				return nil, context.RaiseError(fmt.Sprintf("internal error: invalid format in schemaPath: %s", part), path)

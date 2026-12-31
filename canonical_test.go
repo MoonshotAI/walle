@@ -1926,6 +1926,49 @@ func TestCanonicalDegradesLocallyNotWholeSchema(t *testing.T) {
 			gone: []string{`"minLength":-1`},
 		},
 		{
+			name: "enum under a brace property name",
+			in:   `{"type":"object","properties":{"{x}":{"type":"string","enum":["a","b"]}}}`,
+			keep: []string{`"{x}":{"enum":["a","b"],"type":"string"}`},
+		},
+		{
+			name: "required under a brace property name",
+			in:   `{"type":"object","properties":{"user_{id}":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}}}`,
+			keep: []string{`"user_{id}"`, `"required":["a"]`},
+		},
+		{
+			name: "$ref under a brace property name",
+			in:   `{"type":"object","properties":{"{x}":{"$ref":"#/$defs/S"}},"$defs":{"S":{"type":"string","minLength":1}}}`,
+			keep: []string{`"{x}":{"$ref":"#/$defs/S"}`},
+		},
+		{
+			name: "anyOf under a brace property name",
+			in:   `{"type":"object","properties":{"{x}":{"anyOf":[{"type":"string"},{"type":"number"}]}}}`,
+			keep: []string{`"{x}":{"anyOf":[{"type":"string"},{"type":"number"}]}`},
+		},
+		{
+			name: "property name that looks like an anyOf index",
+			in:   `{"type":"object","properties":{"anyOf{0}":{"type":"string","enum":["a","b"]}}}`,
+			keep: []string{`"anyOf{0}":{"enum":["a","b"],"type":"string"}`},
+		},
+		{
+			name: "unsupported keyword on a brace property name",
+			in:   `{"type":"object","properties":{"{x}":{"type":"string","format":"uuid"}}}`,
+			keep: []string{`"{x}":{"type":"string"}`},
+			gone: []string{"format"},
+		},
+		{
+			name: "invalid bound on a brace property name that looks like an anyOf index",
+			in:   `{"type":"object","properties":{"anyOf{0}":{"type":"string","minLength":-1}}}`,
+			keep: []string{`"anyOf{0}":{"minLength":0,"type":"string"}`},
+			gone: []string{`"minLength":-1`},
+		},
+		{
+			name: "invalid bound inside anyOf branch still repaired",
+			in:   `{"type":"object","properties":{"a":{"anyOf":[{"type":"string","minLength":-1},{"type":"number"}]}}}`,
+			keep: []string{`"minLength":0`, `{"type":"number"}`},
+			gone: []string{`"minLength":-1`},
+		},
+		{
 			name: "unsupported keyword at root",
 			in:   `{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"allOf":[{"title":"x"}]}`,
 			keep: []string{`"required":["a"]`, `"type":"string"`},
