@@ -324,8 +324,10 @@ func (v *schemaValidator) TraverseSchema(schema SchemaDict, path schemaPath, cur
 			)
 		}
 
-		for propName, propSchema := range props {
-			propSchemaObj, ok := propSchema.(SchemaDict)
+		// Repairs are not independent (a bound error repairs the whole schema), so
+		// the order has to be fixed.
+		for _, propName := range sortedSchemaKeys(props) {
+			propSchemaObj, ok := props[propName].(SchemaDict)
 			if !ok {
 				continue
 			}

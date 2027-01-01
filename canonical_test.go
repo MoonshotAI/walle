@@ -2897,3 +2897,39 @@ func TestCanonicalRefConflictThroughRootAliases(t *testing.T) {
 		})
 	}
 }
+
+// Repeated calls on one schema must return one string, whatever order the keys
+// are visited in.
+func TestCanonicalIndependentOfKeyOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name, schema, want string
+	}{
+		{
+			name:   "definition rewritten during distribution still rules out a branch",
+			schema: `{"$defs":{"Target":{"type":"object","anyOf":[{"properties":{"path":{"type":"string"}},"required":["path"]},{"properties":{"url":{"type":"string"}},"required":["url"]}]}},"type":"object","properties":{"target":{"type":"string","anyOf":[{"enum":["auto"]},{"$ref":"#/$defs/Target"}]}}}`,
+			want:   `{"$defs":{"Target":{"anyOf":[{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},{"properties":{"url":{"type":"string"}},"required":["url"],"type":"object"}]}},"properties":{"target":{"anyOf":[{"enum":["auto"],"type":"string"}]}},"type":"object"}`,
+		},
+		{
+			name:   "names of hoisted definitions",
+			schema: `{"type":"object","properties":{"billing":{"type":"object","properties":{"zip":{"type":"string"}}},"pickup":{"$ref":"#/properties/billing"},"shipping":{"$ref":"#/properties/billing","description":"delivery address"}}}`,
+			want:   `{"$defs":{"__ref_properties_billing":{"properties":{"zip":{"type":"string"}},"type":"object"},"__ref_properties_billing_2":{"properties":{"zip":{"type":"string"}},"type":"object"}},"properties":{"billing":{"properties":{"zip":{"type":"string"}},"type":"object"},"pickup":{"$ref":"#/$defs/__ref_properties_billing"},"shipping":{"$ref":"#/$defs/__ref_properties_billing_2","description":"delivery address"}},"type":"object"}`,
+		},
+		{
+			name:   "properties repaired in turn",
+			schema: `{"type":"object","properties":{"a":{"anyOf":[{"anyOf":[{"type":"string","minLength":2,"maxLength":1}]}]},"b":{"$ref":"#/properties/a","type":"string","maxLength":5}}}`,
+			want:   `{"properties":{"a":{"anyOf":[{"anyOf":[{"type":"string"}]}]},"b":{"anyOf":[{"anyOf":[{"maxLength":5,"type":"string"}]}]}},"type":"object"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 50; i++ {
+				s, err := ParseSchema(tc.schema)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, _ := s.Canonical(); got != tc.want {
+					t.Fatalf("run %d: got %s, want %s", i, got, tc.want)
+				}
+			}
+		})
+	}
+}

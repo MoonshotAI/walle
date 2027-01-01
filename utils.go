@@ -405,7 +405,8 @@ func rewriteRefs(node any, root, defs SchemaDict, keyByVariant map[string]string
 		}
 		// Iterate over a snapshot: hoisting may add keys to $defs, which is a
 		// child of root and would otherwise be mutated during its own range.
-		for _, key := range mapKeys(n) {
+		// Sorted, so that colliding definition names get the same suffix every time.
+		for _, key := range sortedSchemaKeys(n) {
 			if key != Ref {
 				rewriteRefs(n[key], root, defs, keyByVariant, queue)
 			}
