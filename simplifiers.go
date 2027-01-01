@@ -461,7 +461,7 @@ func SimplifyDistributeAnyOfParent(schema Schema, path schemaPath) Schema {
 		return schema
 	}
 
-	distributeAnyOf(SchemaDict(node), SchemaDict(schema))
+	distributeAnyOf(SchemaDict(node), SchemaDict(schema), SchemaDict(schema))
 	return schema
 }
 

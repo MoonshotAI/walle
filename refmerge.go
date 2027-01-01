@@ -408,7 +408,7 @@ func distributeAnyOfParentKeywords(root SchemaDict) SchemaDict {
 		return root
 	}
 
-	distributeAnyOf(copied, copied)
+	distributeAnyOf(copied, copied, root)
 	return copied
 }
 
@@ -436,7 +436,10 @@ func hasDistributableAnyOf(node any, root SchemaDict) bool {
 }
 
 // distributeAnyOf walks the tree and rewrites every distributable node in place.
-func distributeAnyOf(node any, root SchemaDict) {
+// Branch references are resolved against original: distributing a definition moves
+// its type into its branches, so looking it up in root would give an answer that
+// depends on which of the two nodes the walk reached first.
+func distributeAnyOf(node any, root, original SchemaDict) {
 	switch n := node.(type) {
 	case SchemaDict:
 		if branches, outer, ok := distributableAnyOf(n, root); ok {
@@ -446,7 +449,7 @@ func distributeAnyOf(node any, root SchemaDict) {
 				if !ok {
 					continue
 				}
-				if branchContradictsParent(root, outer, branchDict) {
+				if branchContradictsParent(original, outer, branchDict) {
 					continue
 				}
 				merged = append(merged, mergeStricter(outer, branchDict))
@@ -468,11 +471,11 @@ func distributeAnyOf(node any, root SchemaDict) {
 			}
 		}
 		for _, value := range n {
-			distributeAnyOf(value, root)
+			distributeAnyOf(value, root, original)
 		}
 	case SchemaList:
 		for _, item := range n {
-			distributeAnyOf(item, root)
+			distributeAnyOf(item, root, original)
 		}
 	}
 }
