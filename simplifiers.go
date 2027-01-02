@@ -259,7 +259,7 @@ func (v *keywordValidators) simplifyIntersectEnumWithType(typeList []string) Sim
 		kept := make(SchemaList, 0, len(enum))
 		for _, val := range enum {
 			for _, t := range typeList {
-				if matches, err := v.utils.IsTypeMatch(val, t, nil, path); err == nil && matches {
+				if v.utils.matchesType(val, t) {
 					kept = append(kept, val)
 					break
 				}

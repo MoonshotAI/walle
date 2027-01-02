@@ -1887,3 +1887,204 @@ func TestDirectNumericRangeComparedAtInputPrecision(t *testing.T) {
 	require.Equal(t, "{}", got)
 	require.ErrorContains(t, warning, "cannot be greater than")
 }
+
+func TestNullableNumericEnumOrderIndependent(t *testing.T) {
+	validSchemas := []string{
+		`{"type":["integer","null"],"enum":[1,null]}`,
+		`{"type":["null","integer"],"enum":[1,null]}`,
+		`{"type":["integer","null"],"enum":[null,1]}`,
+		`{"type":["integer","null"],"enum":[null]}`,
+		`{"type":["number","null"],"enum":[1,1.5,null]}`,
+		`{"type":["null","number"],"enum":[1,1.5,null]}`,
+		`{"type":["number","null"],"enum":[null]}`,
+		`{"type":"object","properties":{"a":{"type":["integer","null"],"enum":[1,null]},"b":{"type":"string"}}}`,
+		`{"anyOf":[{"type":["number","null"],"enum":[1.5,null]},{"type":"string"}]}`,
+	}
+
+	levels := []ValidateLevel{
+		ValidateLevelLoose,
+		ValidateLevelLite,
+		ValidateLevelStrict,
+		ValidateLevelUltra,
+		ValidateLevelTest,
+		ValidateLevelDefault,
+	}
+
+	for _, raw := range validSchemas {
+		t.Run(raw, func(t *testing.T) {
+			for _, level := range levels {
+				s, err := ParseSchema(raw)
+				require.NoError(t, err)
+				require.NoError(t, s.Validate(WithValidateLevel(level)), "level=%s", level)
+			}
+
+			s, err := ParseSchema(raw)
+			require.NoError(t, err)
+			got, warning := s.Canonical()
+			require.NoError(t, warning)
+			require.JSONEq(t, raw, got)
+
+			parsed, err := ParseSchema(got)
+			require.NoError(t, err)
+			again, warning := parsed.Canonical()
+			require.NoError(t, warning)
+			require.Equal(t, got, again)
+		})
+	}
+
+	t.Run("ref type intersection sorting integer before null", func(t *testing.T) {
+		raw := `{"type":"object","properties":{"a":{"type":["null","number"],"$ref":"#/$defs/I"}},"$defs":{"I":{"type":["null","integer"],"enum":[1,null]}}}`
+		s, err := ParseSchema(raw)
+		require.NoError(t, err)
+		got, warning := s.Canonical()
+		require.NoError(t, warning)
+		require.JSONEq(t, `{"type":"object","properties":{"a":{"type":["integer","null"],"enum":[1,null]}}}`, got)
+	})
+}
+
+func TestCanonicalNumericEnumIntersectsWithType(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		want     string
+		ultraErr string
+	}{
+		{
+			name:     "integer enum drops fractional and string values",
+			raw:      `{"type":"integer","enum":[1,1.5,"bad"]}`,
+			want:     `{"type":"integer","enum":[1]}`,
+			ultraErr: "not a valid integer",
+		},
+		{
+			name:     "number enum drops string values",
+			raw:      `{"type":"number","enum":[1,"bad"]}`,
+			want:     `{"type":"number","enum":[1]}`,
+			ultraErr: "not a valid number",
+		},
+		{
+			name:     "number enum drops boolean values",
+			raw:      `{"type":"number","enum":[1,2,true]}`,
+			want:     `{"type":"number","enum":[1,2]}`,
+			ultraErr: "not a valid number",
+		},
+		{
+			name:     "integer enum with no valid values drops only enum",
+			raw:      `{"type":"integer","enum":[1.5,"bad"]}`,
+			want:     `{"type":"integer"}`,
+			ultraErr: "not a valid integer",
+		},
+		{
+			name:     "number enum with no valid values drops only enum",
+			raw:      `{"type":"number","enum":["bad",true]}`,
+			want:     `{"type":"number"}`,
+			ultraErr: "not a valid number",
+		},
+		{
+			name:     "nullable integer enum integer-first drops mismatched values",
+			raw:      `{"type":["integer","null"],"enum":[1,1.5,"bad",null]}`,
+			want:     `{"type":["integer","null"],"enum":[1,null]}`,
+			ultraErr: "does not match any type",
+		},
+		{
+			name:     "nullable integer enum null-first drops mismatched values",
+			raw:      `{"type":["null","integer"],"enum":[1,1.5,"bad",null]}`,
+			want:     `{"type":["null","integer"],"enum":[1,null]}`,
+			ultraErr: "does not match any type",
+		},
+		{
+			name:     "nullable number enum drops mismatched values",
+			raw:      `{"type":["number","null"],"enum":[1.5,"bad",null]}`,
+			want:     `{"type":["number","null"],"enum":[1.5,null]}`,
+			ultraErr: "does not match any type",
+		},
+		{
+			name:     "nullable integer enum with no matching values drops only enum",
+			raw:      `{"type":["integer","null"],"enum":[1.5,"bad"]}`,
+			want:     `{"type":["integer","null"]}`,
+			ultraErr: "does not match any type",
+		},
+		{
+			name:     "nested object property keeps sibling properties",
+			raw:      `{"type":"object","properties":{"a":{"type":"integer","enum":[1,1.5,"bad"]},"b":{"type":"string"}}}`,
+			want:     `{"type":"object","properties":{"a":{"type":"integer","enum":[1]},"b":{"type":"string"}}}`,
+			ultraErr: "not a valid integer",
+		},
+		{
+			name:     "root-level items degrades locally",
+			raw:      `{"type":"array","items":{"type":"integer","enum":[1,1.5,"bad"]}}`,
+			want:     `{"type":"array","items":{"type":"integer","enum":[1]}}`,
+			ultraErr: "not a valid integer",
+		},
+		{
+			name:     "root-level anyOf branch degrades locally",
+			raw:      `{"anyOf":[{"type":"integer","enum":[1,1.5,"bad"]},{"type":"string"}]}`,
+			want:     `{"anyOf":[{"type":"integer","enum":[1]},{"type":"string"}]}`,
+			ultraErr: "not a valid integer",
+		},
+		{
+			name:     "dotted property name degrades locally",
+			raw:      `{"type":"object","properties":{"a.b":{"type":"integer","enum":[1,1.5,"bad"]},"keep":{"type":"string"}}}`,
+			want:     `{"type":"object","properties":{"a.b":{"type":"integer","enum":[1]},"keep":{"type":"string"}}}`,
+			ultraErr: "not a valid integer",
+		},
+		{
+			name:     "brace property name degrades locally",
+			raw:      `{"type":"object","properties":{"{x}":{"type":["number","null"],"enum":[1.5,"bad",null]},"keep":{"type":"string"}}}`,
+			want:     `{"type":"object","properties":{"{x}":{"type":["number","null"],"enum":[1.5,null]},"keep":{"type":"string"}}}`,
+			ultraErr: "does not match any type",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, level := range []ValidateLevel{ValidateLevelLoose, ValidateLevelLite, ValidateLevelStrict} {
+				s, err := ParseSchema(tc.raw)
+				require.NoError(t, err)
+				require.NoError(t, s.Validate(WithValidateLevel(level)), "level=%s", level)
+			}
+
+			for _, level := range []ValidateLevel{ValidateLevelUltra, ValidateLevelTest, ValidateLevelDefault} {
+				s, err := ParseSchema(tc.raw)
+				require.NoError(t, err)
+				err = s.Validate(WithValidateLevel(level))
+				require.Error(t, err, "level=%s", level)
+				if tc.ultraErr != "" {
+					require.ErrorContains(t, err, tc.ultraErr, "level=%s", level)
+				}
+			}
+
+			s, err := ParseSchema(tc.raw)
+			require.NoError(t, err)
+			got, warning := s.Canonical()
+			require.Error(t, warning)
+			require.JSONEq(t, tc.want, got)
+
+			parsed, err := ParseSchema(got)
+			require.NoError(t, err)
+			require.NoError(t, parsed.Validate(WithValidateLevel(ValidateLevelUltra)))
+			again, secondWarn := parsed.Canonical()
+			require.NoError(t, secondWarn)
+			require.Equal(t, got, again)
+		})
+	}
+
+	t.Run("non-finite Go floats in numeric enums are filtered out", func(t *testing.T) {
+		intSchema := Schema{
+			Type: Integer,
+			Enum: SchemaList{1.0, math.Inf(1), math.Inf(-1), math.NaN()},
+		}
+		require.ErrorContains(t, intSchema.Validate(WithValidateLevel(ValidateLevelUltra)), "not a valid integer")
+		got, warning := intSchema.Canonical()
+		require.Error(t, warning)
+		require.JSONEq(t, `{"type":"integer","enum":[1]}`, got)
+
+		numSchema := Schema{
+			Type: Number,
+			Enum: SchemaList{1.5, math.NaN(), math.Inf(1)},
+		}
+		require.ErrorContains(t, numSchema.Validate(WithValidateLevel(ValidateLevelUltra)), "NaN or Infinity")
+		got, warning = numSchema.Canonical()
+		require.Error(t, warning)
+		require.JSONEq(t, `{"type":"number","enum":[1.5]}`, got)
+	})
+}
