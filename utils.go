@@ -557,6 +557,35 @@ func deepCopyValue(node any) any {
 	}
 }
 
+// matchesType reports whether value belongs to a valid JSON Schema type
+// without raising validation errors on type mismatches.
+func (u *validateUtils) matchesType(value any, expectedType string) bool {
+	switch expectedType {
+	case String:
+		_, ok := value.(string)
+		return ok
+	case Number:
+		val, ok := value.(float64)
+		return ok && invalidNumberMessage(val) == ""
+	case Integer:
+		val, ok := value.(float64)
+		return ok && isValidIntegerValue(val)
+	case Boolean:
+		_, ok := value.(bool)
+		return ok
+	case Null:
+		return value == nil
+	case Array:
+		_, ok := value.(SchemaList)
+		return ok
+	case Object:
+		_, ok := value.(SchemaDict)
+		return ok
+	default:
+		return false
+	}
+}
+
 func (u *validateUtils) IsTypeMatch(value any, expectedType string, context *validationContext, path schemaPath) (bool, error) {
 	switch expectedType {
 	case String:
@@ -599,36 +628,47 @@ func (u *validateUtils) IsTypeMatch(value any, expectedType string, context *val
 	}
 }
 
-func (u *validateUtils) IsValidInteger(value float64, context *validationContext, path schemaPath) error {
-	if math.Floor(value) != value {
-		return context.RaiseErrorWithSimplify("not a valid integer", path, SimplifyDefault)
-	}
-	return nil
+func isValidIntegerValue(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0) && math.Floor(value) == value
 }
 
-func (u *validateUtils) IsValidNumber(value float64, context *validationContext, path schemaPath) error {
+func invalidNumberMessage(value float64) string {
 	if math.IsNaN(value) || math.IsInf(value, 0) {
-		return context.RaiseErrorWithSimplify("invalid number: NaN or Infinity not allowed", path, SimplifyDefault)
+		return "invalid number: NaN or Infinity not allowed"
 	}
 
 	// not support scientific notation
 	strVal := fmt.Sprintf("%f", value)
 	if strings.Contains(strings.ToLower(strVal), "e") {
-		return context.RaiseErrorWithSimplify("invalid number format: scientific notation not allowed", path, SimplifyDefault)
+		return "invalid number format: scientific notation not allowed"
 	}
 
 	// Check leading zeros
 	if strings.HasPrefix(strVal, "0") || strings.HasPrefix(strVal, "-0") {
 		if len(strVal) == 1 || (strings.HasPrefix(strVal, "-") && len(strVal) == 2) {
-			return nil // 0 or -0 is valid
+			return "" // 0 or -0 is valid
 		}
 		nextCharPos := 1
 		if strings.HasPrefix(strVal, "-") {
 			nextCharPos = 2
 		}
 		if strVal[nextCharPos] != '.' {
-			return context.RaiseErrorWithSimplify("invalid number format: leading zero not allowed for integers", path, SimplifyDefault)
+			return "invalid number format: leading zero not allowed for integers"
 		}
+	}
+	return ""
+}
+
+func (u *validateUtils) IsValidInteger(value float64, context *validationContext, path schemaPath) error {
+	if !isValidIntegerValue(value) {
+		return context.RaiseErrorWithSimplify("not a valid integer", path, SimplifyDefault)
+	}
+	return nil
+}
+
+func (u *validateUtils) IsValidNumber(value float64, context *validationContext, path schemaPath) error {
+	if msg := invalidNumberMessage(value); msg != "" {
+		return context.RaiseErrorWithSimplify(msg, path, SimplifyDefault)
 	}
 	return nil
 }

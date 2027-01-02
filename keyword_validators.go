@@ -222,22 +222,32 @@ func (v *keywordValidators) ValidateEnum(value any, context *validationContext, 
 	// dropped from the enum rather than the enum from the schema; looser levels
 	// accept the schema as written.
 	if v.config.IsUltra() || v.config.IsTest() {
+		for _, t := range typeList {
+			if !ValidTypes[t] {
+				return context.RaiseErrorWithSimplify("invalid type", path, SimplifyRemoveParentSchema)
+			}
+		}
+
 		for _, val := range enum {
 			matchesAnyType := false
 			for _, t := range typeList {
-				matches, err := v.utils.IsTypeMatch(val, t, context, path)
-				if err != nil {
-					return err
-				}
-				if matches {
+				if v.utils.matchesType(val, t) {
 					matchesAnyType = true
 					break
 				}
 			}
 
 			if !matchesAnyType {
+				msg := fmt.Sprintf("enum value (%v) does not match any type in %v", val, typeList)
+				if len(typeList) == 1 {
+					if _, err := v.utils.IsTypeMatch(val, typeList[0], context, path); err != nil {
+						if schemaErr, ok := err.(*SchemaError); ok {
+							msg = schemaErr.Message
+						}
+					}
+				}
 				return context.RaiseErrorWithSimplify(
-					fmt.Sprintf("enum value (%v) does not match any type in %v", val, typeList),
+					msg,
 					path, v.simplifyIntersectEnumWithType(typeList),
 				)
 			}

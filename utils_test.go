@@ -92,6 +92,33 @@ func TestIsTypeMatch(t *testing.T) {
 	})
 }
 
+func TestMatchesType(t *testing.T) {
+	must := require.New(t)
+	utils := &validateUtils{}
+
+	must.True(utils.matchesType("test", String))
+	must.False(utils.matchesType(1.0, String))
+	must.True(utils.matchesType(42.5, Number))
+	must.False(utils.matchesType("42.5", Number))
+	must.False(utils.matchesType(nil, Number))
+	must.False(utils.matchesType(math.NaN(), Number))
+	must.False(utils.matchesType(math.Inf(1), Number))
+	must.True(utils.matchesType(42.0, Integer))
+	must.False(utils.matchesType(42.5, Integer))
+	must.False(utils.matchesType(nil, Integer))
+	must.False(utils.matchesType(math.NaN(), Integer))
+	must.False(utils.matchesType(math.Inf(1), Integer))
+	must.True(utils.matchesType(true, Boolean))
+	must.False(utils.matchesType("true", Boolean))
+	must.True(utils.matchesType(nil, Null))
+	must.False(utils.matchesType(0.0, Null))
+	must.True(utils.matchesType(SchemaList{1.0}, Array))
+	must.False(utils.matchesType(SchemaDict{}, Array))
+	must.True(utils.matchesType(SchemaDict{"a": 1.0}, Object))
+	must.False(utils.matchesType(SchemaList{}, Object))
+	must.False(utils.matchesType("value", "invalid-type"))
+}
+
 func TestIsValidNumber(t *testing.T) {
 	t.Run("Number validation", func(t *testing.T) {
 		must := require.New(t)
